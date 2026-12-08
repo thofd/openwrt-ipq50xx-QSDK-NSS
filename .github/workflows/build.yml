@@ -329,6 +329,36 @@ jobs:
               echo "  MISS $sym (=m)"; missing=1
             fi
           done
+          # 802.11s needs a wpad that was built with CONFIG_MESH.  The mesh
+          # variant is swapped in per device through DEVICE_PACKAGES, because
+          # the two variants install the same /usr/sbin/wpad: with
+          # TARGET_PER_DEVICE_ROOTFS the profile package is selected as
+          # MODULE_DEFAULT (so =m, built but not installed into the shared
+          # rootfs) and the image step removes wpad-basic-mbedtls from that
+          # board's copy before adding the mesh one.  If this ever comes out
+          # =y the shared rootfs would carry both and the image step would die
+          # on the second /usr/sbin/wpad - an hour and a half in, after
+          # everything else built - so it is asserted here instead.
+          if grep -q '^CONFIG_PACKAGE_wpad-mesh-mbedtls=m$' .config; then
+            echo "  ok   CONFIG_PACKAGE_wpad-mesh-mbedtls (=m)"
+          else
+            echo "  MISS CONFIG_PACKAGE_wpad-mesh-mbedtls (=m)"; missing=1
+          fi
+          if grep -q '^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$' .config; then
+            echo "  BAD  wpad-mesh-mbedtls is =y - it would collide with wpad-basic-mbedtls"
+            missing=1
+          fi
+          for dev in cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3; do
+            blk=$(awk -v d="define Device/${dev}" \
+                     '$0 == d { f = 1 } f && /^endef/ { exit } f' \
+                     target/linux/qualcommax/image/ipq50xx.mk)
+            case "$blk" in
+              *-wpad-basic-mbedtls*wpad-mesh-mbedtls*)
+                echo "  ok   ${dev} swaps in wpad-mesh-mbedtls" ;;
+              *)
+                echo "  MISS ${dev} wpad swap in ipq50xx.mk"; missing=1 ;;
+            esac
+          done
           [ "$missing" = 0 ] || { echo "config seed did not survive defconfig"; exit 1; }
 
       # musl lists a single URL and gets no mirror from projectsmirrors.json,

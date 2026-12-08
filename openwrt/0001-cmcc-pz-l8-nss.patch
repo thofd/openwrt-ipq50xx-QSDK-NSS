@@ -450,7 +450,7 @@ index 60348cc..4bbc054 100644
  	PAGESIZE := 2048
  	IMAGE_SIZE := 59392k
  	NAND_SIZE := 128m
-+	DEVICE_PACKAGES := ipq-wifi-cmcc_pz-l8
++	DEVICE_PACKAGES := ipq-wifi-cmcc_pz-l8 -wpad-basic-mbedtls wpad-mesh-mbedtls
  endef
  TARGET_DEVICES += cmcc_pz-l8
  

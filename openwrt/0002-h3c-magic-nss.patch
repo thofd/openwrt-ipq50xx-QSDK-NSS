@@ -23,7 +23,7 @@ index 60348cc..5792b44 100644
 +	PAGESIZE := 2048
 +	IMAGE_SIZE := 40960k
 +	NAND_SIZE := 128m
-+	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 \
++	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls \
 +		kmod-leds-gpio \
 +		ipq-wifi-h3c_magic-nx30
 +endef
@@ -40,7 +40,7 @@ index 60348cc..5792b44 100644
 +	PAGESIZE := 2048
 +	IMAGE_SIZE := 40960k
 +	NAND_SIZE := 128m
-+	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 \
++	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls \
 +		kmod-leds-gpio \
 +		ipq-wifi-h3c_magic-rc3000-v1
 +endef
@@ -57,7 +57,7 @@ index 60348cc..5792b44 100644
 +	PAGESIZE := 2048
 +	IMAGE_SIZE := 40960k
 +	NAND_SIZE := 128m
-+	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 \
++	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls \
 +		kmod-leds-gpio \
 +		ipq-wifi-h3c_magic-rc3000-v2
 +endef
@@ -74,7 +74,7 @@ index 60348cc..5792b44 100644
 +	PAGESIZE := 2048
 +	IMAGE_SIZE := 40960k
 +	NAND_SIZE := 128m
-+	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 \
++	DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls \
 +		kmod-leds-gpio \
 +		ipq-wifi-h3c_magic-rc3000-v3
 +endef
