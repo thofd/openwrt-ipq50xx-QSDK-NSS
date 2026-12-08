@@ -129,8 +129,16 @@ jobs:
           # Drop both the device choice and that pick, so the multi-device pass
           # below recomputes it as =m - built, but installed only into the
           # per-device rootfs.  Leaving it at =y is what killed the last build.
+          #
+          # Every profile package walks the same path, so the wpad swap has to
+          # be dropped here too: the single-device pass leaves an explicit
+          # CONFIG_PACKAGE_wpad-mesh-mbedtls=y behind, and an explicit value
+          # survives defconfig - only a deleted line gets recomputed to the
+          # MODULE_DEFAULT =m that the per-device rootfs needs.  Deleting the
+          # ipq-wifi pick alone was why the first mesh build failed here.
           sed -i -e '/^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_/d' \
-                 -e '/^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$/d' .config
+                 -e '/^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$/d' \
+                 -e '/^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$/d' .config
           {
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
@@ -359,7 +367,10 @@ jobs:
                 echo "  MISS ${dev} wpad swap in ipq50xx.mk"; missing=1 ;;
             esac
           done
-          [ "$missing" = 0 ] || { echo "config seed did not survive defconfig"; exit 1; }
+          [ "$missing" = 0 ] || {
+            echo "--- CONFIG_PACKAGE_wpad* as it stands ---"
+            grep -E '^CONFIG_PACKAGE_wpad' .config || echo "  (none)"
+            echo "config seed did not survive defconfig"; exit 1; }
 
       # musl lists a single URL and gets no mirror from projectsmirrors.json,
       # which only rewrites URLs carrying an @PROJECT marker (busybox has one,
