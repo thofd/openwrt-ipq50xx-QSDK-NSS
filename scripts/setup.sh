@@ -149,8 +149,10 @@ grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)' "$OW/.config" || true
 missing=0
 for sym in \
     CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
+    CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
     CONFIG_NSS_FIRMWARE_VERSION_12_5 \
     CONFIG_PACKAGE_kmod-qca-nss-drv \
+    CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
     CONFIG_PACKAGE_nss-firmware-ipq50xx
 do
     grep -q "^${sym}=y" "$OW/.config" || { echo "  MISSING: $sym"; missing=1; }
