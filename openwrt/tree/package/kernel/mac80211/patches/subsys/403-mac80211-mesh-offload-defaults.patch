@@ -1,0 +1,39 @@
+From: mesh offload bring-up <nss@local>
+Subject: [PATCH] mac80211: give the driver the mesh knobs it will read at start
+
+401 copies dot11MeshTTL, path_refresh_time and dot11MeshForwarding into
+bss_conf when a mesh parameter is changed, but nothing writes them when a mesh
+is started.  A driver reading them out of the first bss_info_changed of a mesh
+that was never reconfigured gets three zeroes, and a zero
+nss_offld_mesh_forward_enabled is indistinguishable from a deliberate "block
+forwarding": block_mesh_fwd is set, and the mesh drops everything it was asked
+to forward.
+
+Fill them in at ieee80211_start_mesh(), from the same mshcfg the beacon is
+built from, right before the notification that carries them to the driver.
+
+
+--- a/net/mac80211/mesh.c
++++ b/net/mac80211/mesh.c
+@@ -1208,6 +1208,21 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	/*
++	 * The mesh offload parameters, as the driver will read them out of
++	 * bss_info_changed on the notification below.  cfg.c writes these when
++	 * a mesh parameter is changed, but nothing wrote them at start: a driver
++	 * reading them there would get three zeroes and could not tell
++	 * "forwarding is off" from "nobody has ever set this", which is the
++	 * difference between an offloaded mesh and one that drops every frame it
++	 * is asked to forward.
++	 */
++	sdata->vif.bss_conf.nss_offld_ttl = ifmsh->mshcfg.dot11MeshTTL;
++	sdata->vif.bss_conf.nss_offld_mpath_refresh_time =
++		ifmsh->mshcfg.path_refresh_time;
++	sdata->vif.bss_conf.nss_offld_mesh_forward_enabled =
++		ifmsh->mshcfg.dot11MeshForwarding;
++
+ 	ieee80211_recalc_dtim(sdata, drv_get_tsf(local, sdata));
+ 	ieee80211_link_info_change_notify(sdata, &sdata->deflink, changed);
+ 

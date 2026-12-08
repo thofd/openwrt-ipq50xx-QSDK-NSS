@@ -135,3 +135,47 @@ find it with `ls /sys/class/net | grep mesh`.
 
 **`iw dev <mesh> get mesh_param` with no argument prints help, not values.** Ask for
 one: `iw dev phy0-mesh0 get mesh_param mesh_fwding`.
+
+## Handing the path table to NSS (998, not yet built)
+
+Everything above keeps the mesh on the host path, which costs a radio its NSS fast
+path. 998 is the other half: the driver hands a mesh vdev to the NSS mesh manager, so
+802.11s forwards in the firmware and the radio keeps its offload.
+
+**Why a mesh vdev needs more than a vdev.** NSS offloads an AP by registering a VAP
+and its peers; a four-address mesh frame is not addressed to a peer and cannot be
+resolved that way. The firmware keeps a separate path table — destination, next hop,
+metric, expiry — and `qca-nss-wifi-meshmgr.ko` is the client that programs it. Three
+pieces, in the order the manager wants them:
+
+| piece | where | what |
+|---|---|---|
+| vdev creation | `ath11k_nss_vdev_up()` | `nss_wifi_meshmgr_if_create_sync()` with TTL/refresh/proxy mode, then `..._assoc_link_vap_sync()` for the link vdev, then `..._if_up()` |
+| peer mapping | unchanged | the link vdev's peers are the AP's; what was missing was the association above |
+| path sync, host→NSS | `config_mesh_offload_path` op | mpath/proxy add, update, delete |
+| path sync, NSS→host | the manager's event callback | refresh, expiry, delete, path-not-found, proxy learn/add/update → `ieee80211_mesh_path_offld_change_notify()` |
+
+**It is created at `vdev_up`, not at `vdev_create`, and that is the whole difference
+from the vendor patch.** `nss_wifi_meshmgr_if_create_sync()` calls `dev_hold()` on the
+netdev; at `add_interface` the netdev is not registered yet and `dev_hold()` faults —
+the same fault that makes `ath11k_nss_vdev_create()` store the pointer and never touch
+it. `bss_info_changed` runs after the interface is up, so the hold is safe there.
+
+**Three ways to turn it off**, because none of this has run on this board yet:
+
+- `ath11k nss_mesh_offload=0` — the hw flag is never set, mac80211 keeps the table.
+- `mask` — a mesh vif gets a handle only on a radio `ath11k_nss_dp_owned()` says NSS
+  owns. Under `mask=2` the 2.4 GHz mesh has no handle and stays on the host path.
+- no handle — `ath11k_nss_mesh_config_path()` returns 0 and mac80211 forwards.
+
+If the manager refuses the handle there is **no** host-path fallback to offer: the Rx
+ring is NSS's. The driver says so in `dmesg` rather than leaving a mesh that associates
+and drops everything.
+
+403 fills `bss_conf`'s three mesh knobs at `start_mesh`. Without it a mesh that was
+never reconfigured hands the driver three zeroes, and `nss_offld_mesh_forward_enabled
+= 0` reads as "block forwarding" — a mesh that drops what it was asked to forward.
+
+Still open: the path-table dump and the proxy-path expiry timer are not ported, so
+`/sys/kernel/debug/ieee80211/*/ath11k/` has no mpath/mpp view and NSS-side proxy
+entries age on the firmware's schedule only.

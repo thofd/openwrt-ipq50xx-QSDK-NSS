@@ -367,6 +367,55 @@ jobs:
                 echo "  MISS ${dev} wpad swap in ipq50xx.mk"; missing=1 ;;
             esac
           done
+          # The mesh hooks must stand on their own.  The vendor line
+          # (kuncy7/openwrt-nss-edma) reaches them through 199-001, which is
+          # built around the QSDK driver and assumes mac80211 tells ath11k
+          # about NSS state; this tree has its own nss.c in 991 instead.  If a
+          # 401 ever grows a reference to SUPPORTS_NSS_OFFLOAD or
+          # BSS_CHANGED_NSS_*, it is half of that other stack and will not
+          # build here.
+          MP=openwrt/tree/package/kernel/mac80211/patches/subsys
+          ls $MP/401-*.patch >/dev/null 2>&1 ||
+            { echo "::error::the mac80211 mesh path hooks (401) are missing"; exit 1; }
+          ls $MP/402-*.patch >/dev/null 2>&1 ||
+            { echo "::error::the mesh path flush on restart (402) is missing"; exit 1; }
+          grep -q 'config_mesh_offload_path' $MP/401-*.patch ||
+            { echo "::error::401 no longer adds the config_mesh_offload_path callback"; exit 1; }
+          if grep -qE 'SUPPORTS_NSS_OFFLOAD|BSS_CHANGED_NSS_|ieee80211_nss_bss_info_change_notify' \
+                     $MP/401-*.patch; then
+            echo "::error::401 now references the vendor mac80211 offload stack; it is meant to stand alone"
+            exit 1
+          fi
+          echo "  ok   the mesh path hooks are self-contained"
+
+          # The driver half of the mesh work, and the one mac80211 fill-in it needs.
+          ls $MP/403-*.patch >/dev/null 2>&1 ||
+            { echo "::error::the mesh config defaults at start_mesh (403) are missing"; exit 1; }
+          grep -q 'nss_offld_mesh_forward_enabled' $MP/403-*.patch ||
+            { echo "::error::403 no longer fills in the mesh offload knobs at start_mesh"; exit 1; }
+
+          AP=openwrt/tree/package/kernel/mac80211/patches/ath11k
+          ls $AP/998-*.patch >/dev/null 2>&1 ||
+            { echo "::error::the ath11k mesh offload (998) is missing"; exit 1; }
+          for sym in nss_wifi_meshmgr_if_create_sync \
+                     nss_wifi_meshmgr_assoc_link_vap_sync \
+                     nss_wifi_meshmgr_mesh_path_add \
+                     ath11k_nss_mesh_config_path; do
+            grep -q "$sym" $AP/998-*.patch ||
+              { echo "::error::998 lost $sym"; exit 1; }
+          done
+
+          # The manager is a qca-nss-clients header, so NSS_CFLAGS has to name
+          # that staging directory as well as qca-nss-drv's, and ath11k has to
+          # depend on the module or the header is not there when it compiles.
+          grep -q 'usr/include/qca-nss-clients' openwrt/0001-cmcc-pz-l8-nss.patch ||
+            { echo "::error::NSS_CFLAGS no longer adds the qca-nss-clients headers"; exit 1; }
+          grep -q 'kmod-qca-nss-drv-wifi-meshmgr' openwrt/0001-cmcc-pz-l8-nss.patch ||
+            { echo "::error::ath11k no longer depends on the mesh manager module"; exit 1; }
+          grep -q 'CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr=y' config/*.config ||
+            { echo "::error::the mesh manager module is no longer selected"; exit 1; }
+          echo "  ok   the mesh offload is wired to the manager"
+
           [ "$missing" = 0 ] || {
             echo "--- CONFIG_PACKAGE_wpad* as it stands ---"
             grep -E '^CONFIG_PACKAGE_wpad' .config || echo "  (none)"

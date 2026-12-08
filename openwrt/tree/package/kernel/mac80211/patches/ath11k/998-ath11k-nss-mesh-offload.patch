@@ -1,0 +1,1033 @@
+From: mesh offload bring-up <nss@local>
+Subject: [PATCH] ath11k: hand 802.11s vdevs to the NSS mesh manager
+
+The vendor MAC in this tree offloads an AP or a station vdev and its peers.
+A mesh point is neither: it forwards frames for addresses it has no peer for,
+along a path that HWMP resolved, and NSS cannot work any of that out from the
+frames themselves.  So the firmware keeps a mesh path table of its own and
+qca-nss-wifi-meshmgr.ko programs it, and this drives that module.
+
+Three pieces, in the order the manager expects them:
+
+  - vdev creation.  The mesh vif gets a handle from
+    nss_wifi_meshmgr_if_create_sync(), carrying the TTL, the path refresh
+    interval, the proxy-learning mode and its own address, and then has its
+    link vdev associated with it.  Deliberately at vdev_up and not at
+    vdev_create: the create call dev_hold()s the netdev, and at add_interface
+    the netdev is not registered yet - the fault that made
+    ath11k_nss_vdev_create() keep the pointer without ever touching it.  By
+    the time bss_info_changed says the mesh is starting, the hold is safe.
+
+  - peer mapping.  Nothing new: the link vdev's peer handling is the AP's,
+    which is what a mesh link vdev is.  What was missing was the association
+    above, without which NSS sees a vdev carrying four-address frames it has
+    no entry for and drops every one - measured, before this: the mesh
+    associated, plink ESTAB at -42 dBm, and rx_bytes stayed at 0 on both ends
+    while tx_bytes climbed.
+
+  - path table sync, both directions.  mesh_pathtbl.c calls the
+    config_mesh_offload_path op (401) on add/update/delete and each becomes an
+    mpath or proxy-path message; the firmware reports refresh, expiry, delete
+    and path-not-found events and each becomes a
+    ieee80211_mesh_path_offld_change_notify(), because once NSS forwards, the
+    host stops seeing the traffic that would otherwise keep its own table
+    fresh.
+
+Gated three ways, because this is bring-up on hardware nobody has run it on:
+
+  nss_mesh_offload=0  leaves the flag unset and nothing is programmed.
+  mask               a mesh vif only gets a handle on a radio ath11k_nss_dp_owned()
+                     says NSS owns.  Under mask=2 the 2.4 GHz mesh has no
+                     handle and stays on the host path, which is measured
+                     working at 31 Mbit/s.
+  no handle          ath11k_nss_mesh_config_path() returns 0, so mac80211's own
+                     table forwards.
+
+If the manager refuses the handle there is no host-path fallback to offer on
+that radio - the ring is NSS's - so it says so instead of leaving a mesh that
+associates and silently drops.
+
+Two smaller things this needs.  NSS_CFLAGS grows the qca-nss-clients staging
+dir, which is where nss_wifi_meshmgr.h lives - it is a client header, not one
+of qca-nss-drv's.  And KernelPackage/ath11k gains +kmod-qca-nss-drv-wifi-meshmgr
+so that the header and the module both exist before ath11k compiles; the module
+records the symbol dependency, so modprobe ath11k loads it.
+
+
+--- a/drivers/net/wireless/ath/ath11k/nss.h
++++ b/drivers/net/wireless/ath/ath11k/nss.h
+@@ -195,6 +195,25 @@
+ 	 * it once frames stop entering Linux.
+ 	 */
+ 	bool ap_isolate;
++
++	/*
++	 * The 802.11s state, when this vif is a mesh point on a radio NSS owns.
++	 *
++	 * mesh_handle is the NSS mesh manager's handle for this vif, or
++	 * NSS_WIFI_MESH_HANDLE_INVALID.  It is an s32 and not the manager's own
++	 * typedef on purpose: nss.h is included by everything in ath11k through
++	 * core.h, and only nss.c should have to see that header.
++	 *
++	 * The three values below are the mesh configuration last programmed
++	 * into the firmware.  mac80211 keeps the authoritative copies in
++	 * bss_conf, but bss_info_changed carries no flag per field, so the
++	 * driver caches what it sent and only re-sends on a change.
++	 */
++	s32 mesh_handle;
++	bool mesh_up;
++	u8 mesh_ttl;
++	u32 mesh_refresh_time;
++	bool mesh_forward;
+ };
+ 
+ /* Is there an NSS core on this platform at all? */
+@@ -280,4 +299,26 @@
+ /* Hand a frame to NSS instead of putting it in TCL. */
+ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb);
+ 
++/*
++ * 802.11s.  Whether it can be offloaded at all is a load-time decision, so the
++ * hw capability bit mac80211 checks before it ever calls the driver has to be
++ * set from the same place.
++ */
++bool ath11k_nss_mesh_available(void);
++
++/*
++ * A mesh path appeared, changed or died, as mac80211 reports it through the
++ * config_mesh_offload_path op.  Called with ar->conf_mutex held.
++ */
++struct ieee80211_mesh_path_offld;
++enum ieee80211_mesh_path_offld_cmd;
++
++int ath11k_nss_mesh_config_path(struct ath11k *ar, struct ath11k_vif *arvif,
++				enum ieee80211_mesh_path_offld_cmd cmd,
++				struct ieee80211_mesh_path_offld *path);
++
++/* dot11MeshTTL, path_refresh_time and dot11MeshForwarding, as changed. */
++void ath11k_nss_mesh_config_update(struct ath11k_vif *arvif, u8 ttl,
++				   u32 refresh_ms, bool forward);
++
+ #endif /* ATH11K_NSS_H */
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -23,6 +23,15 @@
+ #include <nss_wifili_if.h>
+ #include <nss_dynamic_interface.h>
+ #include <nss_wifi_vdev.h>
++/*
++ * The mesh table is a client of the wifili mesh interface, not part of the
++ * NSS core: qca-nss-wifi-meshmgr.ko owns it, and these two headers are what
++ * its client API looks like.  Both come from the kernel packages' staging
++ * dirs - nss_cmn.h from qca-nss-drv, nss_wifi_meshmgr.h from
++ * qca-nss-clients - which is what NSS_CFLAGS in the mac80211 Makefile adds.
++ */
++#include <nss_cmn.h>
++#include <nss_wifi_meshmgr.h>
+ 
+ #include "core.h"
+ #include "debug.h"
+@@ -1832,8 +1841,774 @@
+ static void ath11k_nss_vdev_msg_cb(void *app_data, struct nss_cmn_msg *msg)
+ {
+ }
++
++/* ========================================================== the 802.11s half */
++
++/*
++ * Everything above offloads one vdev at a time: an AP or a station, its peers,
++ * and the frames going in and out of it.  802.11s is a different problem, and
++ * not because the frame format differs.
++ *
++ * A mesh point forwards for other mesh points.  Which neighbour a frame for a
++ * given address should go to is not in the frame - it is in a path table,
++ * resolved by HWMP - so NSS cannot derive it from anything it sees in the data
++ * path.  The firmware therefore keeps a table of its own, mac80211 keeps the
++ * authority, and the two are kept in step from both ends:
++ *
++ *   host -> NSS  mesh_pathtbl.c calls the config_mesh_offload_path op with
++ *                ADD / UPDATE / DELETE as a path appears, changes or dies.
++ *   NSS -> host  the firmware reports a path it needs refreshed, a path that
++ *                expired or is gone, and a frame for an address it cannot
++ *                resolve; each of those becomes a mac80211 notification, which
++ *                is what keeps the host's table moving while it no longer sees
++ *                the traffic that proves a path is alive.
++ *
++ * The table is not in the NSS core.  It is in qca-nss-wifi-meshmgr.ko, a client
++ * of the wifili mesh interface that owns the hash and the forwarding rules;
++ * this driver holds one handle per mesh vif and programs entries into it.  That
++ * is why nss.h stores the handle as a plain integer and this file is the only
++ * one that includes the manager's header.
++ *
++ * The handle is created at vdev_up, not at vdev_create, and that is not a
++ * style choice: nss_wifi_meshmgr_if_create_sync() dev_hold()s the netdev, and
++ * at add_interface the netdev is not registered yet - dev_hold() there is a
++ * translation fault on pcpu_refcnt, which is the reason ath11k_nss_vdev_create()
++ * stores the pointer and never touches it.  By the time bss_info_changed says
++ * the mesh is starting, the netdev is live and the hold is safe.
++ *
++ * One radio, one receive path.  A mesh point is offloaded only where
++ * ath11k_nss_dp_owned() says NSS owns the ring, which is what arvif->nss.created
++ * records.  Under mask=2 the 2.4 GHz radio is not offloaded, nothing here runs,
++ * and the mesh forwards in the host - measured at 31 Mbit/s, which is the air,
++ * not the path.  Under mask=3 both radios are offloaded and a mesh vif on
++ * either needs the table below: without it NSS receives four-address frames it
++ * has no entry for and drops every one of them.
++ */
+ 
+ /*
++ * A mesh point's own forwarding has to be offloaded for any of this to matter,
++ * and when it misbehaves the symptom is "the mesh associates but nothing
++ * forwards", which is indistinguishable from a wrong path table.  A load-time
++ * switch makes the two separable on a board without rebuilding: with it off,
++ * the vif keeps NSS's registration but no mesh handle, so the hw flag is never
++ * set and mac80211 keeps the whole thing to itself.
++ */
++static bool ath11k_nss_mesh_offload = true;
++module_param_named(nss_mesh_offload, ath11k_nss_mesh_offload, bool, 0644);
++MODULE_PARM_DESC(nss_mesh_offload,
++		 "Offload 802.11s forwarding to NSS (1 = on, default).  Off means the host path.");
++
++/* dot11MeshTTL's default, and the refresh interval HWMP starts with. */
++#define ATH11K_NSS_MESH_TTL		32
++#define ATH11K_NSS_MESH_REFRESH_MS	1000
++
++bool ath11k_nss_mesh_available(void)
++{
++	return ath11k_nss_mesh_offload;
++}
++
++static bool ath11k_nss_is_mesh(struct ath11k_vif *arvif)
++{
++	return arvif->vif && arvif->vif->type == NL80211_IFTYPE_MESH_POINT;
++}
++
++/* IEEE80211_MESH_PATH_* (net/mac80211/mesh.h) to NSS_WIFI_MESH_PATH_FLAG_*. */
++static u8 ath11k_nss_mesh_path_flags(u8 flags)
++{
++	u8 out = 0;
++
++	if (flags & IEEE80211_MESH_PATH_ACTIVE)
++		out |= NSS_WIFI_MESH_PATH_FLAG_ACTIVE;
++	if (flags & IEEE80211_MESH_PATH_RESOLVING)
++		out |= NSS_WIFI_MESH_PATH_FLAG_RESOLVING;
++	if (flags & IEEE80211_MESH_PATH_RESOLVED)
++		out |= NSS_WIFI_MESH_PATH_FLAG_RESOLVED;
++	if (flags & IEEE80211_MESH_PATH_FIXED)
++		out |= NSS_WIFI_MESH_PATH_FLAG_FIXED;
++
++	return out;
++}
++
++static u8 ath11k_nss_mesh_path_flags_to_host(u8 flags)
++{
++	u8 out = 0;
++
++	if (flags & NSS_WIFI_MESH_PATH_FLAG_ACTIVE)
++		out |= IEEE80211_MESH_PATH_ACTIVE;
++	if (flags & NSS_WIFI_MESH_PATH_FLAG_RESOLVING)
++		out |= IEEE80211_MESH_PATH_RESOLVING;
++	if (flags & NSS_WIFI_MESH_PATH_FLAG_RESOLVED)
++		out |= IEEE80211_MESH_PATH_RESOLVED;
++	if (flags & NSS_WIFI_MESH_PATH_FLAG_FIXED)
++		out |= IEEE80211_MESH_PATH_FIXED;
++
++	return out;
++}
++
++/*
++ * The manager's ACK/NACK.  A rejected path entry is worth seeing - it means the
++ * two tables disagree - but it is not worth a warning per frame, so it goes to
++ * the debug log.
++ */
++static void ath11k_nss_mesh_msg_cb(void *app_data, struct nss_cmn_msg *msg)
++{
++	struct ath11k_base *ab = app_data;
++
++	if (msg->response != NSS_CMN_RESPONSE_ACK)
++		ath11k_dbg(ab, ATH11K_DBG_BOOT,
++			   "nss: mesh msg type %u rejected, response %u error %u\n",
++			   msg->type, msg->response, msg->error);
++}
++
++/* Frames the firmware excepts to the host, on the mesh netdev they belong to. */
++static void ath11k_nss_mesh_data_cb(struct net_device *dev, struct sk_buff *skb,
++				    struct napi_struct *napi)
++{
++	struct ath11k_base *ab = ath11k_nss_ab_of_netdev(dev);
++
++	if (!ab) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	ath11k_nss_rx_deliver(ab, dev, skb);
++}
++
++static void ath11k_nss_mesh_ext_data_cb(struct net_device *dev,
++					struct sk_buff *skb,
++					struct napi_struct *napi)
++{
++	/* Same split as the vdev callback: not all of these are frames. */
++	ath11k_nss_mesh_data_cb(dev, skb, napi);
++}
++
++static void ath11k_nss_mesh_notify(struct ath11k_vif *arvif,
++				   struct ieee80211_mesh_path_offld *path,
++				   enum ieee80211_mesh_path_offld_action action)
++{
++#ifdef CPTCFG_MAC80211_MESH
++	struct ath11k_base *ab = arvif->ar->ab;
++	int ret;
++
++	ret = ieee80211_mesh_path_offld_change_notify(arvif->vif, path, action);
++	if (ret)
++		ath11k_dbg(ab, ATH11K_DBG_BOOT,
++			   "nss: mesh notify action 0x%x refused (%d)\n",
++			   action, ret);
++#endif
++}
++
++/* ---- NSS -> host: what the firmware learned or ran out of ---- */
++
++static void ath11k_nss_mesh_path_refresh(struct ath11k_vif *arvif,
++					 struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_path_refresh_msg *m = &msg->msg.path_refresh_msg;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.mesh_da, m->dest_mac_addr);
++	ether_addr_copy(path.next_hop, m->next_hop_mac_addr);
++	path.flags = ath11k_nss_mesh_path_flags_to_host(m->path_flags);
++
++	ath11k_dbg(arvif->ar->ab, ATH11K_DBG_BOOT,
++		   "nss: mesh path refresh mDA %pM next hop %pM\n",
++		   m->dest_mac_addr, m->next_hop_mac_addr);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_MPATH_REFRESH);
++}
++
++static void ath11k_nss_mesh_path_not_found(struct ath11k_vif *arvif,
++					   struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_mpath_not_found_msg *m = &msg->msg.mpath_not_found_msg;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.da, m->dest_mac_addr);
++	if (m->is_mesh_forward_path)
++		ether_addr_copy(path.ta, m->transmitter_mac_addr);
++
++	/*
++	 * This is the one that starts a resolution: a frame arrived for an
++	 * address with no path, which the host would have noticed on its own
++	 * had it still been receiving those frames.
++	 */
++	ath11k_dbg(arvif->ar->ab, ATH11K_DBG_BOOT,
++		   "nss: mesh no path to %pM (ta %pM, link %u)\n",
++		   m->dest_mac_addr, m->transmitter_mac_addr, m->link_vap_id);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_PATH_NOT_FOUND);
++}
++
++static void ath11k_nss_mesh_path_delete(struct ath11k_vif *arvif,
++					struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_mpath_del_msg *m = &msg->msg.mpath_del;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.mesh_da, m->mesh_dest_mac_addr);
++	ether_addr_copy(path.next_hop, m->next_hop_mac_addr);
++
++	ath11k_dbg(arvif->ar->ab, ATH11K_DBG_BOOT,
++		   "nss: mesh path deleted mDA %pM next hop %pM\n",
++		   m->mesh_dest_mac_addr, m->next_hop_mac_addr);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_MPATH_DEL);
++}
++
++static void ath11k_nss_mesh_path_expiry(struct ath11k_vif *arvif,
++					struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_path_expiry_msg *m = &msg->msg.path_expiry_msg;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.mesh_da, m->mesh_dest_mac_addr);
++	ether_addr_copy(path.next_hop, m->next_hop_mac_addr);
++
++	ath11k_dbg(arvif->ar->ab, ATH11K_DBG_BOOT,
++		   "nss: mesh path expired mDA %pM next hop %pM\n",
++		   m->mesh_dest_mac_addr, m->next_hop_mac_addr);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_MPATH_EXP);
++}
++
++static void ath11k_nss_mesh_proxy_learn(struct ath11k_vif *arvif,
++					struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_proxy_path_learn_msg *m = &msg->msg.proxy_learn_msg;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.mesh_da, m->mesh_dest_mac);
++	ether_addr_copy(path.da, m->dest_mac_addr);
++	path.flags = ath11k_nss_mesh_path_flags_to_host(m->path_flags);
++
++	ath11k_dbg(arvif->ar->ab, ATH11K_DBG_BOOT,
++		   "nss: mesh proxy learn mDA %pM da %pM\n",
++		   m->mesh_dest_mac, m->dest_mac_addr);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_MPP_LEARN);
++}
++
++static void ath11k_nss_mesh_proxy_add(struct ath11k_vif *arvif,
++				      struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_proxy_path_add_msg *m = &msg->msg.proxy_add_msg;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.mesh_da, m->mesh_dest_mac);
++	ether_addr_copy(path.da, m->dest_mac_addr);
++	path.flags = ath11k_nss_mesh_path_flags_to_host(m->path_flags);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_MPP_ADD);
++}
++
++static void ath11k_nss_mesh_proxy_update(struct ath11k_vif *arvif,
++					 struct nss_wifi_mesh_msg *msg)
++{
++	struct nss_wifi_mesh_proxy_path_update_msg *m = &msg->msg.proxy_update_msg;
++	struct ieee80211_mesh_path_offld path = {0};
++
++	ether_addr_copy(path.mesh_da, m->mesh_dest_mac);
++	ether_addr_copy(path.da, m->dest_mac_addr);
++	path.flags = ath11k_nss_mesh_path_flags_to_host(m->path_flags);
++
++	ath11k_nss_mesh_notify(arvif, &path,
++			       IEEE80211_MESH_PATH_OFFLD_ACTION_MPP_UPDATE);
++}
++
++static void ath11k_nss_mesh_event_cb(void *app_data, struct nss_cmn_msg *cmn)
++{
++	struct nss_wifi_mesh_msg *msg = (struct nss_wifi_mesh_msg *)cmn;
++	struct ath11k_vif *arvif = ath11k_nss_arvif_of_netdev(app_data);
++
++	if (!arvif)
++		return;
++
++	switch (msg->cm.type) {
++	case NSS_WIFI_MESH_MSG_PATH_REFRESH:
++		ath11k_nss_mesh_path_refresh(arvif, msg);
++		break;
++	case NSS_WIFI_MESH_MSG_PATH_NOT_FOUND:
++		ath11k_nss_mesh_path_not_found(arvif, msg);
++		break;
++	case NSS_WIFI_MESH_MSG_MPATH_DELETE:
++		ath11k_nss_mesh_path_delete(arvif, msg);
++		break;
++	case NSS_WIFI_MESH_MSG_PATH_EXPIRY:
++		ath11k_nss_mesh_path_expiry(arvif, msg);
++		break;
++	case NSS_WIFI_MESH_MSG_PROXY_PATH_LEARN:
++		ath11k_nss_mesh_proxy_learn(arvif, msg);
++		break;
++	case NSS_WIFI_MESH_MSG_PROXY_PATH_ADD:
++		ath11k_nss_mesh_proxy_add(arvif, msg);
++		break;
++	case NSS_WIFI_MESH_MSG_PROXY_PATH_UPDATE:
++		ath11k_nss_mesh_proxy_update(arvif, msg);
++		break;
++	default:
++		break;
++	}
++}
++
++/* ---- host -> NSS: the path table as mac80211 has it ---- */
++
++static int ath11k_nss_mesh_mpath_add(struct ath11k_vif *arvif,
++				     struct ieee80211_mesh_path_offld *path)
++{
++	struct nss_wifi_mesh_mpath_add_msg *msg;
++	nss_wifi_meshmgr_status_t status;
++	u8 flags;
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
++
++	flags = ath11k_nss_mesh_path_flags(path->flags);
++
++	ether_addr_copy(msg->dest_mac_addr, path->mesh_da);
++	ether_addr_copy(msg->next_hop_mac_addr, path->next_hop);
++	msg->metric = path->metric;
++	msg->hop_count = path->hop_count;
++	msg->path_flags = flags;
++	msg->link_vap_id = arvif->nss.if_num;
++	msg->block_mesh_fwd = path->block_mesh_fwd;
++	/*
++	 * mac80211's side of this is a byte flag and the firmware's is a magic
++	 * value (0xabc for an 802.11 preheader).  Nothing in this tree asks for
++	 * per-packet metadata, so say NONE rather than guess at an encoding:
++	 * a wrong value there would change how the firmware reads the frames,
++	 * and block_mesh_fwd is the only thing that depends on it.
++	 */
++	msg->metadata_type = NSS_WIFI_MESH_PRE_HEADER_NONE;
++
++	status = nss_wifi_meshmgr_mesh_path_add(arvif->nss.mesh_handle, msg,
++						ath11k_nss_mesh_msg_cb,
++						arvif->ar->ab);
++	kfree(msg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh path add %pM via %pM failed (%d)\n",
++			    path->mesh_da, path->next_hop, status);
++		return -EIO;
++	}
++
++	ath11k_dbg(arvif->ar->ab, ATH11K_DBG_BOOT,
++		   "nss: mesh path add %pM via %pM metric %u hops %u flags 0x%x\n",
++		   path->mesh_da, path->next_hop, path->metric, path->hop_count,
++		   flags);
++
++	return 0;
++}
++
++static int ath11k_nss_mesh_mpath_update(struct ath11k_vif *arvif,
++					struct ieee80211_mesh_path_offld *path)
++{
++	struct nss_wifi_mesh_mpath_update_msg *msg;
++	nss_wifi_meshmgr_status_t status;
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
++
++	ether_addr_copy(msg->dest_mac_addr, path->mesh_da);
++	ether_addr_copy(msg->next_hop_mac_addr, path->next_hop);
++	ether_addr_copy(msg->old_next_hop_mac_addr, path->old_next_hop);
++	msg->metric = path->metric;
++	msg->hop_count = path->hop_count;
++	msg->path_flags = ath11k_nss_mesh_path_flags(path->flags);
++	msg->link_vap_id = arvif->nss.if_num;
++	msg->is_mesh_gate = path->mesh_gate;
++	msg->expiry_time = path->exp_time;
++	msg->block_mesh_fwd = path->block_mesh_fwd;
++	/*
++	 * metadata_type stays zero here.  It is a byte in this message and the
++	 * firmware's values are 0xabc/0xdcb, which do not fit, so the honest
++	 * thing is to leave the field alone and leave METADATA_ENABLE_VALID
++	 * unset - which is what the firmware reads as "unchanged".
++	 */
++	/*
++	 * Everything the host knows is sent on every update; the flag word is
++	 * what tells the firmware not to read a field the host did not fill.
++	 */
++	msg->update_flags = NSS_WIFI_MESH_PATH_UPDATE_FLAG_NEXTHOP |
++			    NSS_WIFI_MESH_PATH_UPDATE_FLAG_HOPCOUNT |
++			    NSS_WIFI_MESH_PATH_UPDATE_FLAG_METRIC |
++			    NSS_WIFI_MESH_PATH_UPDATE_FLAG_MESH_FLAGS |
++			    NSS_WIFI_MESH_PATH_UPDATE_FLAG_MESH_GATE |
++			    NSS_WIFI_MESH_PATH_UPDATE_FLAG_EXPIRY_TIME |
++			    NSS_WIFI_MESH_PATH_UPDATE_FLAG_BLOCK_MESH_FWD;
++
++	status = nss_wifi_meshmgr_mesh_path_update(arvif->nss.mesh_handle, msg,
++						   ath11k_nss_mesh_msg_cb,
++						   arvif->ar->ab);
++	kfree(msg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh path update %pM via %pM failed (%d)\n",
++			    path->mesh_da, path->next_hop, status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int ath11k_nss_mesh_mpath_del(struct ath11k_vif *arvif,
++				     struct ieee80211_mesh_path_offld *path)
++{
++	struct nss_wifi_mesh_mpath_del_msg *msg;
++	nss_wifi_meshmgr_status_t status;
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
++
++	ether_addr_copy(msg->mesh_dest_mac_addr, path->mesh_da);
++	ether_addr_copy(msg->next_hop_mac_addr, path->next_hop);
++	msg->link_vap_id = arvif->nss.if_num;
++
++	status = nss_wifi_meshmgr_mesh_path_delete(arvif->nss.mesh_handle, msg,
++						   ath11k_nss_mesh_msg_cb,
++						   arvif->ar->ab);
++	kfree(msg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh path delete %pM via %pM failed (%d)\n",
++			    path->mesh_da, path->next_hop, status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int ath11k_nss_mesh_mpp_add(struct ath11k_vif *arvif,
++				   struct ieee80211_mesh_path_offld *path)
++{
++	struct nss_wifi_mesh_proxy_path_add_msg *msg;
++	nss_wifi_meshmgr_status_t status;
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
++
++	ether_addr_copy(msg->mesh_dest_mac, path->mesh_da);
++	ether_addr_copy(msg->dest_mac_addr, path->da);
++	msg->path_flags = ath11k_nss_mesh_path_flags(path->flags);
++
++	status = nss_wifi_meshmgr_mesh_proxy_path_add(arvif->nss.mesh_handle, msg,
++						      ath11k_nss_mesh_msg_cb,
++						      arvif->ar->ab);
++	kfree(msg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh proxy add da %pM mDA %pM failed (%d)\n",
++			    path->da, path->mesh_da, status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int ath11k_nss_mesh_mpp_update(struct ath11k_vif *arvif,
++				      struct ieee80211_mesh_path_offld *path)
++{
++	struct nss_wifi_mesh_proxy_path_update_msg *msg;
++	nss_wifi_meshmgr_status_t status;
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
++
++	ether_addr_copy(msg->mesh_dest_mac, path->mesh_da);
++	ether_addr_copy(msg->dest_mac_addr, path->da);
++	msg->path_flags = ath11k_nss_mesh_path_flags(path->flags);
++	msg->bitmap = NSS_WIFI_MESH_PROXY_PATH_UPDATE_FLAG_MESH;
++
++	status = nss_wifi_meshmgr_mesh_proxy_path_update(arvif->nss.mesh_handle,
++							 msg,
++							 ath11k_nss_mesh_msg_cb,
++							 arvif->ar->ab);
++	kfree(msg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh proxy update da %pM mDA %pM failed (%d)\n",
++			    path->da, path->mesh_da, status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int ath11k_nss_mesh_mpp_del(struct ath11k_vif *arvif,
++				   struct ieee80211_mesh_path_offld *path)
++{
++	struct nss_wifi_mesh_proxy_path_del_msg *msg;
++	nss_wifi_meshmgr_status_t status;
++
++	msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
++
++	ether_addr_copy(msg->mesh_dest_mac_addr, path->mesh_da);
++	ether_addr_copy(msg->dest_mac_addr, path->da);
++
++	status = nss_wifi_meshmgr_mesh_proxy_path_delete(arvif->nss.mesh_handle,
++							 msg,
++							 ath11k_nss_mesh_msg_cb,
++							 arvif->ar->ab);
++	kfree(msg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh proxy delete da %pM mDA %pM failed (%d)\n",
++			    path->da, path->mesh_da, status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++/*
++ * Called from the config_mesh_offload_path op, which mac80211 only issues once
++ * the hw flag is set.  A mesh vif on a radio NSS does not own has no handle,
++ * and there is then nothing to program: mac80211's own table is the one that
++ * forwards, which is exactly what happens today under mask=2.
++ */
++int ath11k_nss_mesh_config_path(struct ath11k *ar, struct ath11k_vif *arvif,
++				enum ieee80211_mesh_path_offld_cmd cmd,
++				struct ieee80211_mesh_path_offld *path)
++{
++	if (!ath11k_nss_mesh_offload)
++		return 0;
++
++	if (arvif->nss.mesh_handle == NSS_WIFI_MESH_HANDLE_INVALID)
++		return 0;
++
++	switch (cmd) {
++	case IEEE80211_MESH_PATH_OFFLD_CMD_ADD_MPATH:
++		return ath11k_nss_mesh_mpath_add(arvif, path);
++	case IEEE80211_MESH_PATH_OFFLD_CMD_UPDATE_MPATH:
++		return ath11k_nss_mesh_mpath_update(arvif, path);
++	case IEEE80211_MESH_PATH_OFFLD_CMD_DELETE_MPATH:
++		return ath11k_nss_mesh_mpath_del(arvif, path);
++	case IEEE80211_MESH_PATH_OFFLD_CMD_ADD_MPP:
++		return ath11k_nss_mesh_mpp_add(arvif, path);
++	case IEEE80211_MESH_PATH_OFFLD_CMD_UPDATE_MPP:
++		return ath11k_nss_mesh_mpp_update(arvif, path);
++	case IEEE80211_MESH_PATH_OFFLD_CMD_DELETE_MPP:
++		return ath11k_nss_mesh_mpp_del(arvif, path);
++	default:
++		return -EINVAL;
++	}
++}
++
++/*
++ * The three configurable knobs, from the mesh parameters mac80211 keeps in
++ * bss_conf.  All zero means "nothing changed" - bss_info_changed carries no
++ * per-field flag for these, so the driver re-reads them whenever the mesh
++ * configuration is touched.
++ */
++void ath11k_nss_mesh_config_update(struct ath11k_vif *arvif, u8 ttl,
++				   u32 refresh_ms, bool forward)
++{
++	struct ath11k_base *ab = arvif->ar->ab;
++	struct nss_wifi_mesh_config_msg *cfg;
++	nss_wifi_meshmgr_status_t status;
++
++	if (!ath11k_nss_mesh_offload)
++		return;
++
++	if (arvif->nss.mesh_handle == NSS_WIFI_MESH_HANDLE_INVALID)
++		return;
++
++	if (ttl)
++		arvif->nss.mesh_ttl = ttl;
++	if (refresh_ms)
++		arvif->nss.mesh_refresh_time = refresh_ms;
++	arvif->nss.mesh_forward = forward;
++
++	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
++	if (!cfg)
++		return;
++
++	cfg->ttl = arvif->nss.mesh_ttl;
++	cfg->mesh_path_refresh_time = arvif->nss.mesh_refresh_time;
++	cfg->block_mesh_forwarding = !arvif->nss.mesh_forward;
++	cfg->config_flags = NSS_WIFI_MESH_CONFIG_FLAG_TTL_VALID |
++			    NSS_WIFI_MESH_CONFIG_FLAG_MPATH_REFRESH_VALID |
++			    NSS_WIFI_MESH_CONFIG_FLAG_BLOCK_MESH_FWD_VALID;
++
++	status = nss_wifi_meshmgr_mesh_config_update_sync(arvif->nss.mesh_handle,
++							  cfg);
++	kfree(cfg);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS)
++		ath11k_warn(ab, "nss: mesh config update failed (%d)\n", status);
++}
++
++/* ---- the handle's lifetime ---- */
++
++static void ath11k_nss_mesh_destroy(struct ath11k_vif *arvif)
++{
++	struct ath11k_base *ab = arvif->ar->ab;
++	nss_wifi_meshmgr_status_t status;
++
++	if (arvif->nss.mesh_handle == NSS_WIFI_MESH_HANDLE_INVALID)
++		return;
++
++	if (arvif->nss.mesh_up) {
++		status = nss_wifi_meshmgr_if_down(arvif->nss.mesh_handle);
++		if (status != NSS_WIFI_MESHMGR_SUCCESS)
++			ath11k_dbg(ab, ATH11K_DBG_BOOT,
++				   "nss: mesh if down on teardown returned %d\n",
++				   status);
++		arvif->nss.mesh_up = false;
++	}
++
++	status = nss_wifi_meshmgr_if_destroy_sync(arvif->nss.mesh_handle);
++	if (status != NSS_WIFI_MESHMGR_SUCCESS)
++		ath11k_warn(ab, "nss: mesh destroy failed (%d)\n", status);
++
++	ath11k_dbg(ab, ATH11K_DBG_BOOT, "nss: mesh handle %d gone from vdev %u\n",
++		   arvif->nss.mesh_handle, arvif->vdev_id);
++
++	arvif->nss.mesh_handle = NSS_WIFI_MESH_HANDLE_INVALID;
++}
++
++/*
++ * Called from vdev_up, once per beacon start and again after a channel switch,
++ * so it has to be idempotent.  The order is the one the manager expects: create
++ * the mesh interface, tell it which link vdev carries its frames, then bring it
++ * up - a link described after the interface is up is a link that never gets
++ * used.
++ */
++static void ath11k_nss_mesh_up(struct ath11k_vif *arvif)
++{
++	struct ath11k_base *ab = arvif->ar->ab;
++	struct nss_wifi_mesh_config_msg *cfg;
++	struct nss_wifi_mesh_assoc_link_vap *assoc;
++	nss_wifi_meshmgr_status_t status;
++	s32 handle;
++
++	if (arvif->nss.mesh_up)
++		return;
++
++	if (arvif->nss.mesh_handle == NSS_WIFI_MESH_HANDLE_INVALID) {
++		if (!arvif->nss.ndev) {
++			ath11k_warn(ab, "nss: mesh vdev %u has no netdev, not offloading it\n",
++				    arvif->vdev_id);
++			return;
++		}
++
++		if (!arvif->nss.mesh_ttl)
++			arvif->nss.mesh_ttl = ATH11K_NSS_MESH_TTL;
++		if (!arvif->nss.mesh_refresh_time)
++			arvif->nss.mesh_refresh_time = ATH11K_NSS_MESH_REFRESH_MS;
++		arvif->nss.mesh_forward = true;
++
++		cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
++		if (!cfg)
++			return;
++
++		cfg->ttl = arvif->nss.mesh_ttl;
++		cfg->mesh_path_refresh_time = arvif->nss.mesh_refresh_time;
++		/*
++		 * Independent learning: the firmware keeps its own proxy table
++		 * and tells the host what it learned, which is what the proxy
++		 * path notifications above carry.  The alternative, host-assisted
++		 * learning, makes every proxy path a round trip through
++		 * mac80211 before it can forward, and there is nothing on this
++		 * board that needs it.
++		 */
++		cfg->mpp_learning_mode = NSS_WIFI_MESH_MPP_LEARNING_MODE_INDEPENDENT_NSS;
++		cfg->block_mesh_forwarding = !arvif->nss.mesh_forward;
++		ether_addr_copy(cfg->local_mac_addr, arvif->vif->addr);
++		cfg->config_flags = NSS_WIFI_MESH_CONFIG_FLAG_TTL_VALID |
++				    NSS_WIFI_MESH_CONFIG_FLAG_MPATH_REFRESH_VALID |
++				    NSS_WIFI_MESH_CONFIG_FLAG_MPP_LEARNING_MODE_VALID |
++				    NSS_WIFI_MESH_CONFIG_FLAG_BLOCK_MESH_FWD_VALID |
++				    NSS_WIFI_MESH_CONFIG_FLAG_LOCAL_MAC_VALID;
++
++		handle = nss_wifi_meshmgr_if_create_sync(arvif->nss.ndev, cfg,
++							     ath11k_nss_mesh_data_cb,
++							     ath11k_nss_mesh_ext_data_cb,
++							     ath11k_nss_mesh_event_cb);
++		kfree(cfg);
++
++		if (handle == NSS_WIFI_MESH_HANDLE_INVALID) {
++			/*
++			 * There is no host-path fallback to offer here: the
++			 * ring belongs to NSS, so a mesh vif on this radio
++			 * forwards through the manager or not at all.  Say so
++			 * plainly instead of leaving a mesh that associates and
++			 * then silently drops everything.
++			 */
++			ath11k_warn(ab, "nss: mesh manager refused vdev %u; 802.11s on this radio will not forward (mask=3 needs it)\n",
++				    arvif->vdev_id);
++			return;
++		}
++
++		arvif->nss.mesh_handle = handle;
++	}
++
++	assoc = kzalloc(sizeof(*assoc), GFP_KERNEL);
++	if (!assoc)
++		return;
++
++	assoc->link_vap_id = arvif->nss.if_num;
++
++	status = nss_wifi_meshmgr_assoc_link_vap_sync(arvif->nss.mesh_handle,
++						      assoc);
++	kfree(assoc);
++
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(ab, "nss: mesh link %d -> handle %d refused (%d)\n",
++			    arvif->nss.if_num, arvif->nss.mesh_handle, status);
++		return;
++	}
++
++	status = nss_wifi_meshmgr_if_up(arvif->nss.mesh_handle);
++	if (status != NSS_WIFI_MESHMGR_SUCCESS) {
++		ath11k_warn(ab, "nss: mesh handle %d up failed (%d)\n",
++			    arvif->nss.mesh_handle, status);
++		return;
++	}
++
++	arvif->nss.mesh_up = true;
++
++	ath11k_info(ab, "nss: mesh handle %d up on %s, link %d\n",
++		    arvif->nss.mesh_handle,
++		    arvif->nss.ndev ? arvif->nss.ndev->name : "(none)",
++		    arvif->nss.if_num);
++}
++
++static void ath11k_nss_mesh_down(struct ath11k_vif *arvif)
++{
++	struct ath11k_base *ab = arvif->ar->ab;
++	nss_wifi_meshmgr_status_t status;
++
++	if (!arvif->nss.mesh_up)
++		return;
++
++	status = nss_wifi_meshmgr_if_down(arvif->nss.mesh_handle);
++	if (status != NSS_WIFI_MESHMGR_SUCCESS)
++		ath11k_warn(ab, "nss: mesh handle %d down failed (%d)\n",
++			    arvif->nss.mesh_handle, status);
++
++	arvif->nss.mesh_up = false;
++}
++
++/*
+  * Hand a frame ath11k was about to put in TCL to NSS instead.  Called from
+  * ath11k_nss_dp_tx(), which has already converted an 802.11 frame to 802.3.
+  */
+@@ -2062,6 +2837,15 @@
+ 	if (!nss->enabled || !arvif->nss.created)
+ 		return;
+ 
++	/*
++	 * A mesh point needs its mesh interface up before the link it uses is
++	 * useful; the link vdev's own UP goes out below either way, because a
++	 * vdev NSS knows about but never forwards on is still better than one
++	 * that vanished.
++	 */
++	if (ath11k_nss_is_mesh(arvif))
++		ath11k_nss_mesh_up(arvif);
++
+ 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+ 	if (!msg)
+ 		return;
+@@ -2089,6 +2873,10 @@
+ 	if (!nss->enabled || !arvif->nss.created)
+ 		return;
+ 
++	/* Stop the mesh half before the link it programs paths on. */
++	if (ath11k_nss_is_mesh(arvif))
++		ath11k_nss_mesh_down(arvif);
++
+ 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+ 	if (!msg)
+ 		return;
+@@ -2149,6 +2937,9 @@
+ 
+ 	ath11k_nss_peer_delete_all(ab, arvif->vdev_id);
+ 
++	/* The manager's handle, and with it its encap/decap interfaces. */
++	ath11k_nss_mesh_destroy(arvif);
++
+ 	nss_unregister_wifi_vdev_if(ifnum);
+ 	nss_dynamic_interface_dealloc_node(ifnum,
+ 					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -3674,6 +3674,21 @@
+ 		ath11k_nss_vdev_set_ap_bridge(arvif, !info->ap_isolate);
+ 	}
+ 
++#ifdef CPTCFG_MAC80211_MESH
++	/*
++	 * The mesh parameters NSS needs are in bss_conf as plain values, which
++	 * is why this is keyed on the beacon changing rather than on a flag of
++	 * their own: mac80211 rewrites them and notifies BSS_CHANGED_BEACON
++	 * whenever a mesh parameter is touched, and fills them in at start_mesh
++	 * (403) so they are never a stale zero here.
++	 */
++	if ((changed & BSS_CHANGED_BEACON) &&
++	    arvif->vif->type == NL80211_IFTYPE_MESH_POINT)
++		ath11k_nss_mesh_config_update(arvif, info->nss_offld_ttl,
++					      info->nss_offld_mpath_refresh_time,
++					      info->nss_offld_mesh_forward_enabled);
++#endif
++
+ 	if (changed & BSS_CHANGED_ERP_CTS_PROT) {
+ 		u32 cts_prot;
+ 
+@@ -6843,6 +6858,8 @@
+ 	 * this, but leaving it at -1 keeps a stale read obvious.
+ 	 */
+ 	arvif->nss.if_num = -1;
++	/* Likewise for the mesh handle: 0 is a handle the manager can hand out. */
++	arvif->nss.mesh_handle = -1;
+ 
+ 	arvif->ar = ar;
+ 	arvif->vif = vif;
+@@ -9966,6 +9983,29 @@
+ 	return ret;
+ }
+ 
++#ifdef CPTCFG_MAC80211_MESH
++/*
++ * A mesh path was added, changed or deleted in mac80211's table.  NSS keeps its
++ * own copy, so this is what keeps the two together; see the 802.11s half of
++ * nss.c for what each command becomes.
++ */
++static void
++ath11k_mac_op_config_mesh_offload_path(struct ieee80211_hw *hw,
++				      struct ieee80211_vif *vif,
++				      enum ieee80211_mesh_path_offld_cmd cmd,
++				      struct ieee80211_mesh_path_offld *path)
++{
++	struct ath11k *ar = hw->priv;
++	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
++	int ret;
++
++	ret = ath11k_nss_mesh_config_path(ar, arvif, cmd, path);
++	if (ret)
++		ath11k_warn(ar->ab, "nss: mesh path command %d on vdev %u failed (%d)\n",
++			    cmd, arvif->vdev_id, ret);
++}
++#endif
++
+ static const struct ieee80211_ops ath11k_ops = {
+ 	.tx				= ath11k_mac_op_tx,
+ 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
+@@ -10023,6 +10063,9 @@
+ 	.set_sar_specs			= ath11k_mac_op_set_bios_sar_specs,
+ 	.remain_on_channel		= ath11k_mac_op_remain_on_channel,
+ 	.cancel_remain_on_channel	= ath11k_mac_op_cancel_remain_on_channel,
++#ifdef CPTCFG_MAC80211_MESH
++	.config_mesh_offload_path	= ath11k_mac_op_config_mesh_offload_path,
++#endif
+ };
+ 
+ static void ath11k_mac_update_ch_list(struct ath11k *ar,
+@@ -10409,6 +10452,18 @@
+ 	ieee80211_hw_set(ar->hw, SUPPORTS_TX_FRAG);
+ 	ieee80211_hw_set(ar->hw, REPORTS_LOW_ACK);
+ 
++#ifdef CPTCFG_MAC80211_MESH
++	/*
++	 * Whether 802.11s paths can be programmed into NSS.  This is a per-radio
++	 * fact, not a per-vif one - a mesh point on a radio NSS does not own
++	 * keeps its table in the host, and ath11k_nss_mesh_config_path() will
++	 * decline every command for it.  The flag exists so mac80211 asks at
++	 * all; the driver still decides what to do with each request.
++	 */
++	if (ath11k_nss_mesh_available())
++		ieee80211_hw_set(ar->hw, SUPPORTS_MESH_NSS_OFFLOAD);
++#endif
++
+ 	if (ath11k_frame_mode == ATH11K_HW_TXRX_ETHERNET) {
+ 		ieee80211_hw_set(ar->hw, SUPPORTS_TX_ENCAP_OFFLOAD);
+ 		ieee80211_hw_set(ar->hw, SUPPORTS_RX_DECAP_OFFLOAD);
