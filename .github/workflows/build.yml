@@ -44,6 +44,13 @@ env:
   # local disk, but this one is uploaded), so cap it: entries are evicted
   # oldest-first and it is the recent ones a rebuild wants anyway.
   CCACHE_MAXSIZE: 4G
+  # The cross compiler is built from source by every run, so its mtime never
+  # matches and a size+mtime check would miss on every single object.  Hash the
+  # binary instead: same compiler, same hash, cache still hits.
+  CCACHE_COMPILERCHECK: content
+  # Build systems here touch headers without changing them; without this the
+  # toolchain pass alone invalidates most of the cache it just filled.
+  CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_stat_matches
   # Every device this workflow builds.  Adding one here is not enough: its
   # profile still has to exist in the image Makefile the patches install.
   # A manual run can narrow this to one board through the `devices` input;
@@ -163,6 +170,14 @@ jobs:
             # A failed run still produced tens of thousands of correct object
             # files, and the next one should not pay for them again.  Set here
             # rather than in the seed so it covers both config profiles.
+            #
+            # DEVEL is not optional here.  Config-devel.in declares ccache as
+            # `bool "Use ccache" if DEVEL`, so without DEVEL the symbol has no
+            # visible prompt and kconfig recomputes it to its default (n) no
+            # matter what .config says - the value is silently dropped and the
+            # build runs uncached.  Turning DEVEL on only reveals prompts; it
+            # does not change the default of anything inside it.
+            echo "CONFIG_DEVEL=y"
             echo "CONFIG_CCACHE=y"
             for dev in $DEVICES; do
               echo "CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${dev}=y"
@@ -171,7 +186,7 @@ jobs:
           make defconfig
           grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)=' .config
           grep -qx 'CONFIG_CCACHE=y' .config \
-            || { echo "::error::CONFIG_CCACHE did not survive defconfig"; exit 1; }
+            || { echo "::error::CONFIG_CCACHE did not survive defconfig (is CONFIG_DEVEL=y set?)"; exit 1; }
           for dev in $DEVICES; do
             grep -q "^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${dev}=y" .config \
               || { echo "MISSING device: ${dev}"; grep -E '^CONFIG_TARGET_' .config; exit 1; }
@@ -676,7 +691,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: openwrt/.ccache
-          key: ccache-${{ env.OPENWRT_REF }}-${{ github.run_id }}
+          key: ccache-${{ env.OPENWRT_REF }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ env.OPENWRT_REF }}-
 
@@ -781,6 +796,13 @@ jobs:
       # that is exactly when the cache is worth keeping.  Uploading several
       # gigabytes is also the one thing here that must never turn a green
       # build red, hence continue-on-error.
+      # Cheap, and the only way to tell whether the cache is actually paying
+      # for itself: a hit rate near zero means the next run should drop it.
+      - name: Report the compiler cache stats
+        if: always()
+        continue-on-error: true
+        run: CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s
+
       - name: Save the compiler cache
         if: always() && steps.ccache.outputs.cache-hit != 'true'
         continue-on-error: true
