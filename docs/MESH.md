@@ -240,16 +240,20 @@ B2  nss_rxstats: data=18665 ext=4093  → unchanged across 15 s and 14 frames
 ```
 
 Registration was green and nothing was forwarded, so the fault was below the manager's
-table: the vdev was not the kind of vdev the frames needed. 999 changes four things
+table: the vdev was not the kind of vdev the frames needed. 999 changes three things
 about that, and one about the handle's lifetime.
 
-- **`ath11k_nss_opmode()` had no mesh case**, so the vdev was configured with
-  `opmode = 0` (`UNKNOWN`) — a vdev the firmware has no forwarding rules for. A mesh
-  link vdev is an AP: it beacons, its peers are the stations it has plinks with, and it
-  is what frames are transmitted on.
+- **The vdev was an AP and nothing more — and that was never the bug.** ath11k has no
+  mesh vdev type: `ath11k_mac_op_add_interface()` maps `NL80211_IFTYPE_MESH_POINT` onto
+  `WMI_VDEV_TYPE_AP` + `WMI_VDEV_SUBTYPE_MESH_11S`, so `ath11k_nss_opmode()` returned
+  `AP` for it, which is right: a link vdev does beacon, and its plink peers do become
+  stations. (A first cut of 999 added a `WMI_VDEV_TYPE_MESH_POINT` case here. That
+  constant does not exist — the build stopped on it — and the case was dead anyway.
+  What stands in its place is a note saying why it must not come back.)
 - **`mesh_mode_en` and `vap_ext_mode` were left at 0** in that same configuration
-  message, so even as an AP the vdev would read its traffic as FromDS rather than as
-  four-address mesh frames, and the manager's link role was never named.
+  message, so the vdev read its traffic as an AP's FromDS frames and looked for a peer
+  per destination — a mesh frame's destination being by definition not one of its peers.
+  Those two fields are what make it a mesh link, and the manager's role named.
 - **`ath11k_nss_tx()` handed every frame to the link vdev.** That vdev forwards to the
   stations it has peers for, and a mesh frame's destination is by definition not one of
   them — only the manager knows where it goes. Mesh frames now go to
@@ -260,7 +264,7 @@ about that, and one about the handle's lifetime.
   header has to come off with the 802.11 one. `ieee80211_get_DA/SA()` returned the next
   hop and this node's own mesh address.
 
-A fourth change is not about forwarding. Taking the mesh vdev down left the manager's
+The fourth change is not about forwarding. Taking the mesh vdev down left the manager's
 handle, and the netdev references it takes at creation, alive — so mac80211 could never
 unregister the netdev again:
 
