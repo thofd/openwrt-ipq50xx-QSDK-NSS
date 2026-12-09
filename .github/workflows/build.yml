@@ -400,6 +400,21 @@ jobs:
             { echo "::error::nss_offload_mask=$mask but nss_refill_hold=$hold; the Rx refill ring would stay empty"; exit 1; }
           grep -q "mode 'mesh'" $P/files/etc/config/wireless ||
             { echo "::error::the shipped 802.11s iface is missing from $P/files/etc/config/wireless"; exit 1; }
+
+          # A mesh point takes the radio's channel, so a mesh iface on an ACS
+          # radio never joins: wpa_supplicant logs one line, the iface stays UP
+          # without carrier, and no NSS handle is created - i.e. a shipped image
+          # in which 802.11s silently does nothing.  Measured on the board, so it
+          # is asserted here: enabling mesh0 requires a pinned radio0 channel.
+          set -- $(tr -d "'" < $P/files/etc/config/wireless | awk '
+            /^config / { sec = $3 }
+            $1 == "option" && sec == "mesh0" && $2 == "disabled" { md = $3 }
+            $1 == "option" && sec == "radio0" && $2 == "channel"  { rc = $3 }
+            END { print (md == "" ? "1" : md), (rc == "" ? "auto" : rc) }')
+          if [ "$1" != "1" ] && [ "$2" = "auto" ]; then
+            echo "::error::files/etc/config/wireless enables mesh0 while radio0 is channel=auto; the mesh would never join and no NSS handle would be created"
+            exit 1
+          fi
           echo "  ok   both radios offloaded, mask and refill_hold agree, mesh iface shipped"
 
           # The mesh hooks must stand on their own.  The vendor line

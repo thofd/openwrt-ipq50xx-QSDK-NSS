@@ -1,16 +1,21 @@
 # 802.11s on this image
 
-Works. Two `h3c_magic-rc3000-v2` boards form one bridged segment over the air with
-no cable between them, verified 2026-12-08 on the images from run 47024048375's
-successors (`25.12.6`, `r33311-981c978eff`).
+Works on the host path. Two `h3c_magic-rc3000-v2` boards form one bridged segment over
+the air with no cable between them, verified 2026-12-08 on the images from run
+47024048375's successors (`25.12.6`, `r33311-981c978eff`), which predate the mesh
+offload.
 
-The mesh runs on **2.4 GHz**. That much is measured. How it forwards is the part
-that changed: up to 998 the only working combination was the host path, and that is
-still the fallback the mask can select; on this image the vdev goes to the NSS mesh
-manager instead, which is the code 998 adds and the only part of this document that
-has not been on the air yet.
+The mesh runs on **2.4 GHz, on a fixed channel**. Both are measured, and the channel is
+not a preference: `radio0` ships as `channel='auto'`, and a mesh iface on an ACS radio
+never joins. See "Turning it on" below.
 
-## Why the mesh radio cannot be an NSS radio
+How the frames travel is what changed with 998. Up to then the only combination that
+forwarded was the host path, and the mask can still select it. On this image the vdev
+goes to the NSS mesh manager instead, which is verified up to and including the handle
+(2026-12-09, transcript in the last section) but not yet with a second node — and a
+second node is what forwarding a frame takes.
+
+## The failure that `mask=2` worked around
 
 `ath11k_nss_opmode()` in `991-ath11k-nss-wifili-offload.patch` maps AP, STA, IBSS and
 MONITOR. A mesh point has no case: ath11k reuses `WMI_VDEV_TYPE_AP` for
@@ -29,9 +34,10 @@ ping -c4 <peer>                       # 100% packet loss
 ```
 
 Both ends peer, both ends transmit, neither receives. `qca-nss-wifi-meshmgr` does not
-help on its own: it is built and shipped, but `lsmod` shows its reference count at 0 —
-nothing calls it. The fix is either to keep that radio off the NSS, or to give the
-driver a mesh path (998 below, which is what the shipped mask now relies on).
+help on its own without 998: it is built and shipped, but `lsmod` showed its reference
+count at 0 through this whole failure — nothing called it. (On this image it now reads
+`1 ath11k`.) The fix is either to keep that radio off the NSS, or to give the driver a
+mesh path.
 
 ## The mask
 
@@ -66,10 +72,12 @@ is measured to cost nothing for an AP there (CPU 90% idle, 25.8 Mbit/s on a chan
 
 ## Turning it on
 
-`files/etc/config/wireless` ships a `mesh0` iface on `radio0`, disabled. Enable it on
-every board that should join, with the same `mesh_id` and key:
+`files/etc/config/wireless` ships a `mesh0` iface on `radio0`, disabled. Pin the radio
+first, then enable the iface on every board that should join, with the same `mesh_id`
+and key:
 
 ```
+uci set wireless.radio0.channel='6'     # a mesh cannot join an ACS radio
 uci set wireless.mesh0.disabled='0'
 uci set wireless.mesh0.mesh_id='pzl8-mesh'
 uci set wireless.mesh0.key='...'
@@ -77,11 +85,29 @@ uci commit wireless
 wifi reload
 ```
 
-No reboot: slot 0 is already off NSS at boot, so `wifi reload` is enough. The shipped
-`mesh_id` and key are public in this repository — change both, or any other board
-flashed with this image that has mesh enabled will join your segment. The shipped
-`encryption` is `sae`; an open 802.11s link accepts anyone who guesses the mesh id,
-and `none` was only used while bringing this up.
+**The channel line is not optional, and leaving it out fails quietly.** With
+`channel='auto'` the join fails, the iface sits `UP` without carrier, and no NSS handle
+is ever created — so nothing downstream complains either. Measured on this board across
+two boots, `channel='auto'` and `mesh0` enabled:
+
+```
+daemon.err wpa_supplicant: phy0-mesh0: Could not join mesh
+iw dev phy0-mesh0    # type mesh point, no channel line, NO-CARRIER
+dmesg | grep 'mesh handle'   # nothing
+```
+
+With `channel='6'` the same boot gives `MESH-GROUP-STARTED` and `nss: mesh handle 15 up`
+seconds apart, in the one boot. There is no way to keep ACS and have a mesh on the same
+radio: a mesh point takes the radio's channel, it cannot pick its own.
+
+No reboot is needed once the radio has a fixed channel — `wifi reload` recreates the
+iface and the mesh joins. Rebooting is still the honest test, because the boot path
+reaches `vdev_up` through a different sequence than a reload does.
+
+The shipped `mesh_id` and key are public in this repository — change both, or any other
+board flashed with this image that has mesh enabled will join your segment. The shipped
+`encryption` is `sae`; an open 802.11s link accepts anyone who guesses the mesh id, and
+`none` was only used while bringing this up.
 
 ## Handing the path table to NSS (401/402: built; 998: see below)
 
@@ -125,6 +151,10 @@ objects was the piece that could not be skipped.
 | relay through the mesh | peer reaches the upstream gateway in 4–20 ms, `223.5.5.5` in 11–13 ms |
 | 2.4 GHz AP on the host path | 25.8 Mbit/s, CPU 90% idle, channel 65% busy |
 
+Every row above was measured on the **host-path** build, which is what `mask=2` still
+selects. The offloaded path has no throughput numbers yet, because it has not carried a
+frame between two nodes.
+
 The 2.4 GHz AP losing its NSS fast path costs nothing measurable here: the air is the
 limit, not the forwarding path. The 2.4 GHz STA relay moved with it, which was the
 safer of the two anyway — at mask 3 that vdev hits the missing-peer problem until 996
@@ -155,11 +185,11 @@ find it with `ls /sys/class/net | grep mesh`.
 **`iw dev <mesh> get mesh_param` with no argument prints help, not values.** Ask for
 one: `iw dev phy0-mesh0 get mesh_param mesh_fwding`.
 
-## Handing the path table to NSS (998: built, not yet on the air)
+## Handing the path table to NSS (998: built, handle verified)
 
-Everything above describes the host-path mesh, which costs a radio its NSS fast path.
-998 is the other half: the driver hands a mesh vdev to the NSS mesh manager, so
-802.11s forwards in the firmware and the radio keeps its offload. It is what the
+The rest of this document describes the host-path mesh, which costs a radio its NSS
+fast path. 998 is the other half: the driver hands a mesh vdev to the NSS mesh manager,
+so 802.11s forwards in the firmware and the radio keeps its offload. It is what the
 shipped `mask=3` depends on.
 
 **Why a mesh vdev needs more than a vdev.** NSS offloads an AP by registering a VAP
@@ -181,9 +211,28 @@ netdev; at `add_interface` the netdev is not registered yet and `dev_hold()` fau
 the same fault that makes `ath11k_nss_vdev_create()` store the pointer and never touch
 it. `bss_info_changed` runs after the interface is up, so the hold is safe there.
 
-**One switch, not three.** Nothing here has been on the air yet, so the way back has to
-be obvious. If 802.11s must work and 998 turns out to be wrong, it is `mask=2
-refill_hold=2` in `files/etc/modules.d/34-ath11k-nss` and a reboot: that takes radio 0
+**What the board says, at boot** (`build-20261209_090045`, `mask=3`, `channel=6`,
+rebooted, no manual `wifi up`):
+
+```
+   34.991  nss_wifi_meshmgr_if_create_sync: Successfully registered encap and decap iface for Mesh
+   34.992  nss_wifi_meshmgr_if_create_sync: WiFi Mesh interface count:1.
+   34.992  ath11k c000000.wifi: nss: mesh handle 15 up on phy0-mesh0, link 31
+10:30:05  wpa_supplicant: phy0-mesh0: MESH-GROUP-STARTED ssid="pzl8-mesh"
+```
+
+No `nss: mesh …` warning of any kind, and `lsmod` reads
+`qca_nss_wifi_meshmgr 28672 1 ath11k` — the manager is referenced by the driver, which
+it was not before 998. `phy0-mesh0` is `UP`/`LOWER_UP` on channel 6.
+
+What that does **not** prove is that a four-address frame traverses the firmware. For
+that the old criterion still applies, and it needs a second 802.11s node:
+`rx_bytes` across the mesh must climb. Link `ESTAB` with `rx_bytes` pinned at 0 is the
+failure this document opened with, offloaded or not.
+
+**One switch, not three**, and the way back has to be obvious. If 802.11s must work and
+998 turns out to be wrong, it is `mask=2 refill_hold=2` in
+`files/etc/modules.d/34-ath11k-nss` and a reboot: that takes radio 0
 out of NSS entirely, mesh vdev included, and puts it back on the host path this
 document opened with. It is the configuration that shipped before 998.
 

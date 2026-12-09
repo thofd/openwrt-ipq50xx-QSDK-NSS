@@ -66,8 +66,16 @@ config wifi-iface 'default_radio1'
 # 802.11s, shipped off.  Enable it on two or more boards and they form one
 # bridged segment with no cable between them:
 #
+#   uci set wireless.radio0.channel='6'      # see below - not optional
 #   uci set wireless.mesh0.disabled='0'
 #   uci commit wireless && wifi reload
+#
+# The channel line is the one people leave out, and leaving it out does not
+# fail loudly: with channel='auto' wpa_supplicant logs one line
+# ("phy0-mesh0: Could not join mesh"), the iface stays UP with no carrier, and
+# nothing else complains.  A mesh point takes the radio's channel, so it cannot
+# ride an ACS radio - pinning the channel is the price of having mesh at all on
+# this band, and it is why radio0 above stays 'auto' by default.
 #
 # radio0 (2.4 GHz) carries this, and both radios are handed to NSS on this image
 # (/etc/modules.d/34-ath11k-nss), so the mesh vdev forwards through
