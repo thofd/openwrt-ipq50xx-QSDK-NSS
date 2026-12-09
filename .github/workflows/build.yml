@@ -22,6 +22,13 @@ on:
         description: 'OpenWrt tag or commit to build against'
         required: false
         default: 'v25.12.6'
+      # Blank means "every device below".  Naming a subset builds only those,
+      # which is what you want when you are flashing one board and do not need
+      # the other four rootfs images.  Names must match DEVICES exactly.
+      devices:
+        description: 'Space-separated device subset, e.g. h3c_magic-rc3000-v1 (blank = all)'
+        required: false
+        default: ''
       make_release:
         description: 'Publish a GitHub release with the images'
         type: boolean
@@ -33,7 +40,9 @@ env:
   TZ: Asia/Shanghai
   # Every device this workflow builds.  Adding one here is not enough: its
   # profile still has to exist in the image Makefile the patches install.
-  DEVICES: cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3
+  # A manual run can narrow this to one board through the `devices` input;
+  # push and pull_request runs always take the full list.
+  DEVICES: ${{ github.event.inputs.devices || 'cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3' }}
   # Every build publishes its own binary package repository on gh-pages, one
   # directory per build.  A kmod depends on kernel=<version>~<vermagic> and
   # installs nowhere but on an image from the same build, so a single rolling
@@ -240,6 +249,86 @@ jobs:
           echo 'CONFIG_PACKAGE_luci-theme-argon=y' >> .config
           make defconfig
 
+      # EasyTier (mesh VPN) is not in any OpenWrt feed, and its upstream repo
+      # ships three packages side by side (easytier, easytier-noweb,
+      # luci-app-easytier), so it is cloned into package/ rather than wired in
+      # through feeds.conf - same treatment as Argon above, and for the same
+      # reason: the seed config in config/ stays free of a symbol that only
+      # resolves in CI.
+      #
+      # What lands in the image: easytier-core (prebuilt aarch64 binary that the
+      # package Makefile fetches from the upstream release), easytier-cli,
+      # kmod-tun (built from this tree's kernel, so the vermagic matches) and the
+      # LuCI page under VPN -> EasyTier.  easytier-web is left out on purpose:
+      # it is another ~10 MB of binary for a console nobody opens on a router.
+      # Flip CONFIG_EASYTIER_INCLUDE_WEBCONSOLE below if you want it.
+      - name: Add EasyTier
+        env:
+          EASYTIER_REPO: https://github.com/EasyTier/luci-app-easytier.git
+        run: |
+          set -eu
+          git clone --depth 1 "$EASYTIER_REPO" openwrt/package/luci-app-easytier
+
+          # Tracking main, so record what that actually was for this image.
+          EASYTIER_COMMIT=$(git -C openwrt/package/luci-app-easytier \
+                                rev-parse --short HEAD)
+          git -C openwrt/package/luci-app-easytier --no-pager log -1 \
+              --format='easytier %h  %ci  %s'
+          echo "EASYTIER_COMMIT=$EASYTIER_COMMIT" >> "$GITHUB_ENV"
+
+          cd openwrt
+
+          # The version comes from the feed's own version.mk, and it has to name
+          # a release whose assets already exist: Build/Prepare fetches
+          # easytier-linux-<arch>-v<version>.zip at compile time, so pointing at
+          # a tag without a release turns into a 404 forty minutes into the run.
+          # Print it and fail here instead, where the message is readable.
+          EASYTIER_VER=$(sed -n 's/^EASYTIER_VERSION=//p' \
+                             package/luci-app-easytier/version.mk)
+          echo "easytier version: ${EASYTIER_VER:-<unset>}"
+          [ -n "$EASYTIER_VER" ] ||
+              { echo "::error::version.mk carries no EASYTIER_VERSION"; exit 1; }
+          curl -fsSL --connect-timeout 10 --max-time 60 \
+              -o /dev/null -w 'asset check: %{http_code}\n' \
+              "https://github.com/EasyTier/EasyTier/releases/download/v${EASYTIER_VER}/easytier-linux-aarch64-v${EASYTIER_VER}.zip" ||
+              { echo "::error::v${EASYTIER_VER} has no easytier-linux-aarch64 asset"; exit 1; }
+          echo "EASYTIER_VER=$EASYTIER_VER" >> "$GITHUB_ENV"
+
+          # Build/Prepare downloads that zip with a bare wget.  The runner can
+          # reach github.com (it just cloned from it), but a single dropped
+          # connection should cost a retry, not the whole night.
+          if ! grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile; then
+            sed -i 's#wget https://github.com/EasyTier/EasyTier#wget --tries=3 --timeout=120 https://github.com/EasyTier/EasyTier#' \
+                package/luci-app-easytier/easytier/Makefile
+          fi
+          grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile ||
+              { echo "::error::easytier/Makefile no longer has the wget line to harden"; exit 1; }
+
+          # kmod-tun is =y, not =m: the image must boot with /dev/net/tun
+          # already there, because EasyTier opens it before anything could
+          # modprobe on its behalf.  luci-compat is what lets a Lua LuCI app run
+          # under 25.12's JS LuCI; luci-app-easytier depends on it either way.
+          {
+            echo 'CONFIG_PACKAGE_kmod-tun=y'
+            echo 'CONFIG_PACKAGE_easytier=y'
+            echo 'CONFIG_PACKAGE_luci-app-easytier=y'
+            echo 'CONFIG_PACKAGE_luci-compat=y'
+            echo '# CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is not set'
+          } >> .config
+          make defconfig
+
+          # Kconfig drops an unknown symbol without a word, and a package whose
+          # dependency is unmet is silently deselected.  Both look like a green
+          # build and an image without EasyTier, so check the result.
+          for sym in CONFIG_PACKAGE_kmod-tun CONFIG_PACKAGE_easytier \
+                     CONFIG_PACKAGE_luci-app-easytier CONFIG_PACKAGE_luci-compat; do
+            grep -q "^${sym}=y" .config ||
+                { echo "::error::$sym did not survive defconfig"; exit 1; }
+            echo "  ok   $sym"
+          done
+          grep -qx '# CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is not set' .config ||
+              { echo "::error::easytier-web came back on - image size grew"; exit 1; }
+          echo "  ok   easytier-web excluded"
       - name: Verify the expected packages are selected
         run: |
           cd openwrt
@@ -669,6 +758,8 @@ jobs:
             echo "project_commit=$(git -C "$GITHUB_WORKSPACE/pzl8-nss" rev-parse --short HEAD)"
             echo "argon_commit=${ARGON_COMMIT:-none}"
             echo "fullcone_commit=${FULLCONE_COMMIT:-none}"
+            echo "easytier_commit=${EASYTIER_COMMIT:-none}"
+            echo "easytier_version=${EASYTIER_VER:-none}"
             echo "devices=$DEVICES"
             echo "tag=build-${DATE:-unknown}"
             echo "date=$(date -u '+%Y-%m-%d %H:%M UTC')"
@@ -793,7 +884,16 @@ jobs:
         if: success()
         run: |
           set -eu
-          UBI=$(ls "$FIRMWARE"/*cmcc_pz-l8-squashfs-factory.ubi)
+          # Only PZ-L8 has the MIBIB-based U-Boot web page, so a run that does
+          # not build that board has nothing to do here.  Check the output
+          # rather than DEVICES: this keeps working when the input is blank.
+          shopt -s nullglob
+          ubis=( "$FIRMWARE"/*cmcc_pz-l8-squashfs-factory.ubi )
+          if [ "${#ubis[@]}" -eq 0 ]; then
+            echo "no PZ-L8 factory image in this build (DEVICES=$DEVICES), skipping"
+            exit 0
+          fi
+          UBI=${ubis[0]}
           BASE=$(basename "$UBI" -squashfs-factory.ubi)
           MIBIB="$GITHUB_WORKSPACE/pzl8-nss/scripts/pz-l8-116m-mibib.bin"
 
@@ -863,8 +963,17 @@ jobs:
             echo "::error::old revision name survived the rename: $f"
             exit 1
           done
+          # Require a sysupgrade image only for the revisions this run built.
+          # The list used to be hard-coded to v1/v2/v3, so a run narrowed to one
+          # board failed here after the kernel and the rootfs were already done.
           missing=
-          for tag in v1-HW-B v2-HW-A v3-HW-C; do
+          for dev in $DEVICES; do
+            case "$dev" in
+              h3c_magic-rc3000-v1) tag=v1-HW-B ;;
+              h3c_magic-rc3000-v2) tag=v2-HW-A ;;
+              h3c_magic-rc3000-v3) tag=v3-HW-C ;;
+              *) continue ;;
+            esac
             found=
             for f in *h3c_magic-rc3000$tag-squashfs-sysupgrade.bin; do
               found=$f
