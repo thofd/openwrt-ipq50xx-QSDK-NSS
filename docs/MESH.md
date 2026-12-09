@@ -4,8 +4,11 @@ Works. Two `h3c_magic-rc3000-v2` boards form one bridged segment over the air wi
 no cable between them, verified 2026-12-08 on the images from run 47024048375's
 successors (`25.12.6`, `r33311-981c978eff`).
 
-The mesh runs on **2.4 GHz, on the host path**. That is not a preference; it is the
-only combination that forwards frames at all.
+The mesh runs on **2.4 GHz**. That much is measured. How it forwards is the part
+that changed: up to 998 the only working combination was the host path, and that is
+still the fallback the mask can select; on this image the vdev goes to the NSS mesh
+manager instead, which is the code 998 adds and the only part of this document that
+has not been on the air yet.
 
 ## Why the mesh radio cannot be an NSS radio
 
@@ -26,23 +29,38 @@ ping -c4 <peer>                       # 100% packet loss
 ```
 
 Both ends peer, both ends transmit, neither receives. `qca-nss-wifi-meshmgr` does not
-help: it is built and shipped, but `lsmod` shows its reference count at 0 — this
-driver never calls it. The fix is not a module, it is the offload mask.
+help on its own: it is built and shipped, but `lsmod` shows its reference count at 0 —
+nothing calls it. The fix is either to keep that radio off the NSS, or to give the
+driver a mesh path (998 below, which is what the shipped mask now relies on).
 
-## The mask, and why slot 0
+## The mask
 
 NSS owns a radio's Rx ring as a whole, so "AP on NSS, mesh on the host" is not
 available. The choice is per radio, and slot 0 is the internal radio, the 2.4 GHz one
-(`c000000.wifi`; see `docs/FINDINGS.md`). `files/etc/modules.d/34-ath11k-nss` therefore
-ships:
+(`c000000.wifi`; see `docs/FINDINGS.md`).
+
+`files/etc/modules.d/34-ath11k-nss` ships both radios offloaded:
+
+```
+ath11k nss_offload_mask=3 nss_refill_hold=3 frame_mode=2
+```
+
+`refill_hold` has to match: it is only read at module load, and a slot whose ring is
+held but whose offload bit is clear can receive nothing. Changing this needs a reboot
+— NSS has already taken the ring by the time userspace runs.
+
+That is only viable because of 998: without a mesh path, an offloaded mesh vif peers
+and then drops every four-address frame. If mesh turns out broken on this image, the
+one-line fallback is the configuration that shipped before 998 existed:
 
 ```
 ath11k nss_offload_mask=2 nss_refill_hold=2 frame_mode=2
 ```
 
-`refill_hold` has to match: it is only read at module load, and a slot whose ring is
-held but whose offload bit is clear can receive nothing. Raising this to `3` and
-bouncing wifi does not work either — NSS has already taken the ring.
+At mask 2 the mesh vdev never enters NSS at all — `ath11k_nss_vif_event()` returns
+before `ath11k_nss_vdev_create()` — so radio 0 forward 802.11s on the host path, which
+is measured to cost nothing for an AP there (CPU 90% idle, 25.8 Mbit/s on a channel
+65% busy: the air is the limit, not the path).
 
 5 GHz keeps slot 1 and with it the NSS fast path, the ~200 Mbit/s STA relay included.
 
@@ -65,10 +83,11 @@ flashed with this image that has mesh enabled will join your segment. The shippe
 `encryption` is `sae`; an open 802.11s link accepts anyone who guesses the mesh id,
 and `none` was only used while bringing this up.
 
-## Handing the path table to NSS (added, not yet built)
+## Handing the path table to NSS (401/402: built; 998: see below)
 
-Everything above keeps the mesh on the host path. To let NSS forward it instead, the
-driver needs mac80211's path table — NSS will not learn 802.11s paths by itself.
+Without a path table in the firmware, the mesh has to stay on the host path. To let
+NSS forward it instead, the driver needs mac80211's path table — NSS will not learn
+802.11s paths by itself.
 
 Two patches add that interface and nothing else:
 
@@ -90,11 +109,11 @@ the mesh half and keeps clear of `SUPPORTS_NSS_OFFLOAD`, `BSS_CHANGED_NSS_*` and
 `ieee80211_nss_bss_info_change_notify`: any one of them means half of the other
 stack came along.
 
-Nothing implements `config_mesh_offload_path` yet, so the hooks are dead code on
-this image: `ath11k` never sets the hw flag, `drv_config_mesh_offload_path()`
-returns early, and the mesh stays on the host path. That is the next piece of work,
-and it is the one that cannot be skipped — it has to map mac80211's mpath entries
-onto NSS mesh objects, peers included.
+`config_mesh_offload_path` is implemented by 998 (below), which is what lets the
+shipped mask put the mesh radio on NSS. Until 998 landed, the hooks were dead code:
+`ath11k` never set the hw flag, `drv_config_mesh_offload_path()` returned early, and
+the mesh stayed on the host path. Mapping mac80211's mpath entries onto NSS mesh
+objects was the piece that could not be skipped.
 
 ## What it costs
 
@@ -107,10 +126,10 @@ onto NSS mesh objects, peers included.
 | 2.4 GHz AP on the host path | 25.8 Mbit/s, CPU 90% idle, channel 65% busy |
 
 The 2.4 GHz AP losing its NSS fast path costs nothing measurable here: the air is the
-limit, not the forwarding path. The 2.4 GHz STA relay moves to the host path with it,
-which is the safer of the two anyway — at mask 3 that vdev hits the same missing-peer
-problem until 996 taught the AP/STA branch to add a peer, and 996 was only exercised
-on 5 GHz.
+limit, not the forwarding path. The 2.4 GHz STA relay moved with it, which was the
+safer of the two anyway — at mask 3 that vdev hits the missing-peer problem until 996
+taught the AP/STA branch to add a peer, and 996 was only exercised on 5 GHz. Those
+numbers are why the mask shipped as 2 at the time; 998 is what makes 3 defensible.
 
 About 30 Mbit/s is what 2.4 GHz HE20 gives on a crowded channel; the peer reported
 103 Mbit HE-MCS4 HE-NSS2 with zero retries, so the link is not the constraint. Mesh and
@@ -136,11 +155,12 @@ find it with `ls /sys/class/net | grep mesh`.
 **`iw dev <mesh> get mesh_param` with no argument prints help, not values.** Ask for
 one: `iw dev phy0-mesh0 get mesh_param mesh_fwding`.
 
-## Handing the path table to NSS (998, not yet built)
+## Handing the path table to NSS (998, committed; not yet on the air)
 
-Everything above keeps the mesh on the host path, which costs a radio its NSS fast
-path. 998 is the other half: the driver hands a mesh vdev to the NSS mesh manager, so
-802.11s forwards in the firmware and the radio keeps its offload.
+Everything above describes the host-path mesh, which costs a radio its NSS fast path.
+998 is the other half: the driver hands a mesh vdev to the NSS mesh manager, so
+802.11s forwards in the firmware and the radio keeps its offload. It is what the
+shipped `mask=3` depends on.
 
 **Why a mesh vdev needs more than a vdev.** NSS offloads an AP by registering a VAP
 and its peers; a four-address mesh frame is not addressed to a peer and cannot be
@@ -165,7 +185,8 @@ it. `bss_info_changed` runs after the interface is up, so the hold is safe there
 
 - `ath11k nss_mesh_offload=0` — the hw flag is never set, mac80211 keeps the table.
 - `mask` — a mesh vif gets a handle only on a radio `ath11k_nss_dp_owned()` says NSS
-  owns. Under `mask=2` the 2.4 GHz mesh has no handle and stays on the host path.
+  owns. Drop to `mask=2 refill_hold=2` and radio 0 leaves NSS entirely, mesh vdev
+  included, which is the host path this document was written about.
 - no handle — `ath11k_nss_mesh_config_path()` returns 0 and mac80211 forwards.
 
 If the manager refuses the handle there is **no** host-path fallback to offer: the Rx

@@ -35,4 +35,36 @@
 #                  Linux.  Measured: 138 Mbit/s at 41% CPU before, 121-152 at
 #                  2.8% after, and host deliveries per 268 MB fell from 131343
 #                  to 11.
+#
+# Why the mask covers both slots now.
+#
+# This was 2 until 998, with radio 0 (2.4 GHz) deliberately left on the host
+# path.  NSS takes a radio's Rx ring as a whole, so "AP on NSS, 802.11s on the
+# host" is not on offer, and NSS then had no mesh path at all: a mesh vdev
+# registered looking like an AP (ath11k reuses WMI_VDEV_TYPE_AP for mesh point,
+# and ath11k_nss_opmode() has no mesh case to give it), NSS found no path for
+# its four-address frames and dropped every one of them.  Measured on two
+# boards: rx_bytes stuck at 0 on both ends while the peer link sat in ESTAB at
+# -42 dBm, tx_bytes climbing, ping 100% lost.
+#
+# 998 gives NSS a mesh path - the vdev is handed to nss_wifi_meshmgr, which
+# keeps its own forwarding table and is fed the host's - so that is no longer a
+# reason to keep a radio off.  Hence 3: both radios offloaded, 802.11s on radio
+# 0 included.
+#
+# If mesh on radio 0 misbehaves, the way back is one line, and it is exactly the
+# configuration that shipped before 998 existed:
+#
+#   ath11k nss_offload_mask=2 nss_refill_hold=2 frame_mode=2
+#
+# At 2 the mesh vdev never enters NSS at all - ath11k_nss_vif_event() returns
+# before ath11k_nss_vdev_create(), so vdev_up never reaches the mesh manager -
+# and radio 0 forwards 802.11s on the host path.  An AP there costs nothing
+# measurable: CPU 90% idle, 25.8 Mbit/s on a channel 65% busy, so the air is the
+# limit and not the path.
+#
+# One caveat, and it is a measurement rather than a guess: 996 taught the AP/STA
+# branch to add the peer a STA vdev needs, and that branch was only ever
+# exercised on 5 GHz.  A 2.4 GHz STA relay on this image is therefore less
+# tested than it was at mask 2.
 ath11k nss_offload_mask=3 nss_refill_hold=3 frame_mode=2

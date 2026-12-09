@@ -255,6 +255,7 @@ jobs:
             CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
             CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
             CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
+            CONFIG_PACKAGE_MAC80211_MESH \
             CONFIG_NSS_FIRMWARE_VERSION_12_5 \
             CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
@@ -367,6 +368,32 @@ jobs:
                 echo "  MISS ${dev} wpad swap in ipq50xx.mk"; missing=1 ;;
             esac
           done
+          # Both radios are offloaded (mask 3) and 802.11s rides on 998, which
+          # hands the mesh vdev to nss_wifi_meshmgr.  Before 998 this had to be
+          # 2 with radio0 on the host path, because NSS had no mesh path: an
+          # offloaded mesh vdev registered looking like an AP, peered, reported
+          # ESTAB at -42 dBm and delivered nothing - rx_bytes 0 on both ends
+          # while tx climbed.  That failure only shows up on air, so the value
+          # that was measured to work is asserted here instead.
+          grep -qx 'ath11k nss_offload_mask=3 nss_refill_hold=3 frame_mode=2' \
+                   files/etc/modules.d/34-ath11k-nss ||
+            { echo "::error::34-ath11k-nss no longer offloads both radios (mask=3 refill_hold=3) as 998 requires"; exit 1; }
+          # Whatever the numbers are, they have to be the same number.  A held
+          # refill ring that NSS is supposed to take over is never filled, and
+          # a ring NSS never takes over is never filled either - both come out
+          # as a radio that receives nothing, which is a boot-time -110 and an
+          # association that fails three times.
+          # Only the live line counts: the comment block above it also spells
+          # out the mask=2 fallback, and sed would happily match that one too.
+          live=$(grep -v '^[[:space:]]*#' files/etc/modules.d/34-ath11k-nss)
+          mask=$(printf '%s\n' "$live" | sed -n 's/.*nss_offload_mask=\([0-9][0-9]*\).*/\1/p')
+          hold=$(printf '%s\n' "$live" | sed -n 's/.*nss_refill_hold=\([0-9][0-9]*\).*/\1/p')
+          [ -n "$mask" ] && [ "$mask" = "$hold" ] ||
+            { echo "::error::nss_offload_mask=$mask but nss_refill_hold=$hold; the Rx refill ring would stay empty"; exit 1; }
+          grep -q "mode 'mesh'" files/etc/config/wireless ||
+            { echo "::error::the shipped 802.11s iface is missing from files/etc/config/wireless"; exit 1; }
+          echo "  ok   both radios offloaded, mask and refill_hold agree, mesh iface shipped"
+
           # The mesh hooks must stand on their own.  The vendor line
           # (kuncy7/openwrt-nss-edma) reaches them through 199-001, which is
           # built around the QSDK driver and assumes mac80211 tells ath11k
@@ -414,6 +441,14 @@ jobs:
             { echo "::error::ath11k no longer depends on the mesh manager module"; exit 1; }
           grep -q 'CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr=y' config/*.config ||
             { echo "::error::the mesh manager module is no longer selected"; exit 1; }
+          # 401/403/998 are all inside #ifdef CPTCFG_MAC80211_MESH, and that
+          # symbol only exists when CONFIG_PACKAGE_MAC80211_MESH is on.  It
+          # defaults to y, but a default is not a promise: without this line a
+          # build can go green with every mesh hook compiled out.
+          for c in config/*.config; do
+            grep -qx 'CONFIG_PACKAGE_MAC80211_MESH=y' "$c" ||
+              { echo "::error::$c does not pin CONFIG_PACKAGE_MAC80211_MESH=y, so the mesh hooks compile out"; exit 1; }
+          done
           echo "  ok   the mesh offload is wired to the manager"
 
           [ "$missing" = 0 ] || {
