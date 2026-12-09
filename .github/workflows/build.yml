@@ -474,6 +474,22 @@ jobs:
           done
           echo "  ok   the mesh offload is wired to the manager"
 
+          # 998 alone was measured not to forward, and each part of that is one
+          # thing 999 had to add: the vdev was configured as UNKNOWN rather
+          # than as a mesh link, its frames went to the link vdev rather than
+          # to the manager's encapsulation interface, and the 802.11-to-802.3
+          # conversion read the MSDU's addresses out of addr1/addr2, which for
+          # a resolved mesh path are the next hop and this node.  Assert the
+          # pieces, not the file's existence.
+          ls $AP/999-*.patch >/dev/null 2>&1 ||
+            { echo "::error::999 (the mesh vdev wire-up) is missing"; exit 1; }
+          for sym in WMI_VDEV_TYPE_MESH_POINT mesh_mode_en vap_ext_mode \
+                     nss_wifi_meshmgr_tx_buf MESH_FLAGS_AE_A5_A6; do
+            grep -q "$sym" $AP/999-*.patch ||
+              { echo "::error::999 lost $sym"; exit 1; }
+          done
+          echo "  ok   the mesh vdev is configured and fed as a mesh link"
+
           [ "$missing" = 0 ] || {
             echo "--- CONFIG_PACKAGE_wpad* as it stands ---"
             grep -E '^CONFIG_PACKAGE_wpad' .config || echo "  (none)"

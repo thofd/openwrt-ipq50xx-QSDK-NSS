@@ -52,6 +52,15 @@
 # reason to keep a radio off.  Hence 3: both radios offloaded, 802.11s on radio
 # 0 included.
 #
+# Except that a path table is not enough, which is what the two-node test found:
+# 998 registered the vdev, peered and delivered nothing - tx crawling up by one
+# per frame, rx at 0 on both ends, the peer's NSS receive counters frozen.  The
+# vdev also has to be configured as a mesh link, which 999 does: opmode AP
+# rather than UNKNOWN, mesh_mode_en and vap_ext_mode set, and the frames handed
+# to the manager's encapsulation interface instead of to the link vdev.  It
+# also ends the manager's handle with the interface, without which a radio
+# restart cannot unregister the mesh netdev at all.
+#
 # If mesh on radio 0 misbehaves, the way back is one line, and it is exactly the
 # configuration that shipped before 998 existed:
 #

@@ -11,9 +11,10 @@ never joins. See "Turning it on" below.
 
 How the frames travel is what changed with 998. Up to then the only combination that
 forwarded was the host path, and the mask can still select it. On this image the vdev
-goes to the NSS mesh manager instead, which is verified up to and including the handle
-(2026-12-09, transcript in the last section) but not yet with a second node — and a
-second node is what forwarding a frame takes.
+goes to the NSS mesh manager instead, and the two-node test that 998 needed is what
+showed it not forwarding: the vdev registered, peered and delivered nothing. 999 is the
+fix — the vdev was not configured as a mesh link and the frames were going to the wrong
+place — see the last section for what was measured and what changed.
 
 ## The failure that `mask=2` worked around
 
@@ -36,8 +37,9 @@ ping -c4 <peer>                       # 100% packet loss
 Both ends peer, both ends transmit, neither receives. `qca-nss-wifi-meshmgr` does not
 help on its own without 998: it is built and shipped, but `lsmod` showed its reference
 count at 0 through this whole failure — nothing called it. (On this image it now reads
-`1 ath11k`.) The fix is either to keep that radio off the NSS, or to give the driver a
-mesh path.
+`1 ath11k`.) A mesh path is not enough either, which is what the two-node test found:
+998 gave the driver one and this symptom survived. 999 closed the rest of the gap — see
+the last section — and `mask=2` remains the fallback that does not depend on any of it.
 
 ## The mask
 
@@ -55,9 +57,10 @@ ath11k nss_offload_mask=3 nss_refill_hold=3 frame_mode=2
 held but whose offload bit is clear can receive nothing. Changing this needs a reboot
 — NSS has already taken the ring by the time userspace runs.
 
-That is only viable because of 998: without a mesh path, an offloaded mesh vif peers
-and then drops every four-address frame. If mesh turns out broken on this image, the
-one-line fallback is the configuration that shipped before 998 existed:
+That is only viable because of 998 and 999: without a mesh path, an offloaded mesh vif
+peers and then drops every four-address frame, and with a path but a vdev that is not
+configured as a mesh link it does the same. If 802.11s turns out broken on this image,
+the one-line fallback is the configuration that shipped before 998 existed:
 
 ```
 ath11k nss_offload_mask=2 nss_refill_hold=2 frame_mode=2
@@ -185,7 +188,7 @@ find it with `ls /sys/class/net | grep mesh`.
 **`iw dev <mesh> get mesh_param` with no argument prints help, not values.** Ask for
 one: `iw dev phy0-mesh0 get mesh_param mesh_fwding`.
 
-## Handing the path table to NSS (998: built, handle verified)
+## Handing the path table to NSS (998 + 999)
 
 The rest of this document describes the host-path mesh, which costs a radio its NSS
 fast path. 998 is the other half: the driver hands a mesh vdev to the NSS mesh manager,
@@ -225,16 +228,60 @@ No `nss: mesh …` warning of any kind, and `lsmod` reads
 `qca_nss_wifi_meshmgr 28672 1 ath11k` — the manager is referenced by the driver, which
 it was not before 998. `phy0-mesh0` is `UP`/`LOWER_UP` on channel 6.
 
-What that does **not** prove is that a four-address frame traverses the firmware. For
-that the old criterion still applies, and it needs a second 802.11s node:
-`rx_bytes` across the mesh must climb. Link `ESTAB` with `rx_bytes` pinned at 0 is the
-failure this document opened with, offloaded or not.
+What that does **not** prove is that a four-address frame traverses the firmware, and
+on the first two boards it was put on, it did not. With the wire between them pulled:
+
+```
+B1  phy0-mesh0: tx_packets 4299 → 4843, rx_packets 0
+B2  phy0-mesh0: tx_packets 2675, rx_packets 0
+B2  nss_rxstats: data=18665 ext=4093  → unchanged across 15 s and 14 frames
+    peer link ESTAB at -17 dBm, HWMP plink frames cross, ping 100 % lost
+    encryption=none: identical
+```
+
+Registration was green and nothing was forwarded, so the fault was below the manager's
+table: the vdev was not the kind of vdev the frames needed. 999 changes four things
+about that, and one about the handle's lifetime.
+
+- **`ath11k_nss_opmode()` had no mesh case**, so the vdev was configured with
+  `opmode = 0` (`UNKNOWN`) — a vdev the firmware has no forwarding rules for. A mesh
+  link vdev is an AP: it beacons, its peers are the stations it has plinks with, and it
+  is what frames are transmitted on.
+- **`mesh_mode_en` and `vap_ext_mode` were left at 0** in that same configuration
+  message, so even as an AP the vdev would read its traffic as FromDS rather than as
+  four-address mesh frames, and the manager's link role was never named.
+- **`ath11k_nss_tx()` handed every frame to the link vdev.** That vdev forwards to the
+  stations it has peers for, and a mesh frame's destination is by definition not one of
+  them — only the manager knows where it goes. Mesh frames now go to
+  `nss_wifi_meshmgr_tx_buf()` and its encapsulation interface.
+- **The conversion had to become mesh-aware** as a consequence. A frame from mac80211
+  has already had its path resolved, so addr1..4 are hop addresses; the MSDU's own
+  destination and source are addr3/addr4 or the address extension, and the Mesh Control
+  header has to come off with the 802.11 one. `ieee80211_get_DA/SA()` returned the next
+  hop and this node's own mesh address.
+
+A fourth change is not about forwarding. Taking the mesh vdev down left the manager's
+handle, and the netdev references it takes at creation, alive — so mac80211 could never
+unregister the netdev again:
+
+```
+unregister_netdevice: waiting for phy0-mesh0 to become free. Usage count = 2
+```
+
+The radio then never comes back, and every later `wifi reload` hangs on that line. At
+`mask=2` the count is 0 and radio 0 bounces cleanly, which is why the fault only showed
+up once the mask went to 3. The handle now goes down with the interface.
+
+The criterion for whether all of that worked is unchanged, and still needs a second
+node: `rx_bytes` across the mesh must climb. Link `ESTAB` with `rx_bytes` pinned at 0
+is what the four points above are measured against.
 
 **One switch, not three**, and the way back has to be obvious. If 802.11s must work and
-998 turns out to be wrong, it is `mask=2 refill_hold=2` in
+the offload turns out to be wrong, it is `mask=2 refill_hold=2` in
 `files/etc/modules.d/34-ath11k-nss` and a reboot: that takes radio 0
 out of NSS entirely, mesh vdev included, and puts it back on the host path this
-document opened with. It is the configuration that shipped before 998.
+document opened with. It is the configuration that shipped before 998, and the one that
+forwarded 8/8 and 20/20 at 1400 bytes on the two boards 998 was tested against.
 
 - `ath11k nss_mesh_offload=0` looks like a switch and is not one. It clears the hw
   flag, so mac80211 never calls `config_mesh_offload_path()` and keeps the table to
