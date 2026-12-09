@@ -155,7 +155,7 @@ find it with `ls /sys/class/net | grep mesh`.
 **`iw dev <mesh> get mesh_param` with no argument prints help, not values.** Ask for
 one: `iw dev phy0-mesh0 get mesh_param mesh_fwding`.
 
-## Handing the path table to NSS (998, committed; not yet on the air)
+## Handing the path table to NSS (998: built, not yet on the air)
 
 Everything above describes the host-path mesh, which costs a radio its NSS fast path.
 998 is the other half: the driver hands a mesh vdev to the NSS mesh manager, so
@@ -181,17 +181,21 @@ netdev; at `add_interface` the netdev is not registered yet and `dev_hold()` fau
 the same fault that makes `ath11k_nss_vdev_create()` store the pointer and never touch
 it. `bss_info_changed` runs after the interface is up, so the hold is safe there.
 
-**Three ways to turn it off**, because none of this has run on this board yet:
+**One switch, not three.** Nothing here has been on the air yet, so the way back has to
+be obvious. If 802.11s must work and 998 turns out to be wrong, it is `mask=2
+refill_hold=2` in `files/etc/modules.d/34-ath11k-nss` and a reboot: that takes radio 0
+out of NSS entirely, mesh vdev included, and puts it back on the host path this
+document opened with. It is the configuration that shipped before 998.
 
-- `ath11k nss_mesh_offload=0` — the hw flag is never set, mac80211 keeps the table.
-- `mask` — a mesh vif gets a handle only on a radio `ath11k_nss_dp_owned()` says NSS
-  owns. Drop to `mask=2 refill_hold=2` and radio 0 leaves NSS entirely, mesh vdev
-  included, which is the host path this document was written about.
-- no handle — `ath11k_nss_mesh_config_path()` returns 0 and mac80211 forwards.
-
-If the manager refuses the handle there is **no** host-path fallback to offer: the Rx
-ring is NSS's. The driver says so in `dmesg` rather than leaving a mesh that associates
-and drops everything.
+- `ath11k nss_mesh_offload=0` looks like a switch and is not one. It clears the hw
+  flag, so mac80211 never calls `config_mesh_offload_path()` and keeps the table to
+  itself — but `ath11k_nss_mesh_up()` still hands the vdev to the manager at
+  `vdev_up`, and on a radio NSS owns there is no host path left for the frames the
+  manager has no path for. The mesh then associates and forwards nothing: the failure
+  this whole document is about, reached by a different route.
+- A refused handle is the same situation from the other side. There is no host-path
+  fallback to offer because the Rx ring is NSS's, so the driver says so in `dmesg`
+  rather than leaving a mesh that associates and drops everything.
 
 403 fills `bss_conf`'s three mesh knobs at `start_mesh`. Without it a mesh that was
 never reconfigured hands the driver three zeroes, and `nss_offld_mesh_forward_enabled
