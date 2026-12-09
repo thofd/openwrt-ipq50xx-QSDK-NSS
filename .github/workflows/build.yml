@@ -243,6 +243,14 @@ jobs:
       - name: Verify the expected packages are selected
         run: |
           cd openwrt
+          # From here on this step is standing in the OpenWrt tree, not in the
+          # project.  The two checkouts are siblings on purpose - the tree
+          # goes to openwrt/, this project to pzl8-nss/ - so a bare
+          # "openwrt/tree/..." resolves to openwrt/openwrt/tree/... and never
+          # exists.  Name the project once here and root the project-relative
+          # paths below on it.  (.config is deliberately NOT rooted: that one
+          # has to be the generated config in this tree.)
+          P=$GITHUB_WORKSPACE/pzl8-nss
           missing=0
           for sym in \
             CONFIG_PACKAGE_kmod-qca-nss-drv \
@@ -376,7 +384,7 @@ jobs:
           # while tx climbed.  That failure only shows up on air, so the value
           # that was measured to work is asserted here instead.
           grep -qx 'ath11k nss_offload_mask=3 nss_refill_hold=3 frame_mode=2' \
-                   files/etc/modules.d/34-ath11k-nss ||
+                   $P/files/etc/modules.d/34-ath11k-nss ||
             { echo "::error::34-ath11k-nss no longer offloads both radios (mask=3 refill_hold=3) as 998 requires"; exit 1; }
           # Whatever the numbers are, they have to be the same number.  A held
           # refill ring that NSS is supposed to take over is never filled, and
@@ -385,13 +393,13 @@ jobs:
           # association that fails three times.
           # Only the live line counts: the comment block above it also spells
           # out the mask=2 fallback, and sed would happily match that one too.
-          live=$(grep -v '^[[:space:]]*#' files/etc/modules.d/34-ath11k-nss)
+          live=$(grep -v '^[[:space:]]*#' $P/files/etc/modules.d/34-ath11k-nss)
           mask=$(printf '%s\n' "$live" | sed -n 's/.*nss_offload_mask=\([0-9][0-9]*\).*/\1/p')
           hold=$(printf '%s\n' "$live" | sed -n 's/.*nss_refill_hold=\([0-9][0-9]*\).*/\1/p')
           [ -n "$mask" ] && [ "$mask" = "$hold" ] ||
             { echo "::error::nss_offload_mask=$mask but nss_refill_hold=$hold; the Rx refill ring would stay empty"; exit 1; }
-          grep -q "mode 'mesh'" files/etc/config/wireless ||
-            { echo "::error::the shipped 802.11s iface is missing from files/etc/config/wireless"; exit 1; }
+          grep -q "mode 'mesh'" $P/files/etc/config/wireless ||
+            { echo "::error::the shipped 802.11s iface is missing from $P/files/etc/config/wireless"; exit 1; }
           echo "  ok   both radios offloaded, mask and refill_hold agree, mesh iface shipped"
 
           # The mesh hooks must stand on their own.  The vendor line
@@ -401,7 +409,7 @@ jobs:
           # 401 ever grows a reference to SUPPORTS_NSS_OFFLOAD or
           # BSS_CHANGED_NSS_*, it is half of that other stack and will not
           # build here.
-          MP=openwrt/tree/package/kernel/mac80211/patches/subsys
+          MP=$P/openwrt/tree/package/kernel/mac80211/patches/subsys
           ls $MP/401-*.patch >/dev/null 2>&1 ||
             { echo "::error::the mac80211 mesh path hooks (401) are missing"; exit 1; }
           ls $MP/402-*.patch >/dev/null 2>&1 ||
@@ -421,7 +429,7 @@ jobs:
           grep -q 'nss_offld_mesh_forward_enabled' $MP/403-*.patch ||
             { echo "::error::403 no longer fills in the mesh offload knobs at start_mesh"; exit 1; }
 
-          AP=openwrt/tree/package/kernel/mac80211/patches/ath11k
+          AP=$P/openwrt/tree/package/kernel/mac80211/patches/ath11k
           ls $AP/998-*.patch >/dev/null 2>&1 ||
             { echo "::error::the ath11k mesh offload (998) is missing"; exit 1; }
           for sym in nss_wifi_meshmgr_if_create_sync \
@@ -435,17 +443,17 @@ jobs:
           # The manager is a qca-nss-clients header, so NSS_CFLAGS has to name
           # that staging directory as well as qca-nss-drv's, and ath11k has to
           # depend on the module or the header is not there when it compiles.
-          grep -q 'usr/include/qca-nss-clients' openwrt/0001-cmcc-pz-l8-nss.patch ||
+          grep -q 'usr/include/qca-nss-clients' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
             { echo "::error::NSS_CFLAGS no longer adds the qca-nss-clients headers"; exit 1; }
-          grep -q 'kmod-qca-nss-drv-wifi-meshmgr' openwrt/0001-cmcc-pz-l8-nss.patch ||
+          grep -q 'kmod-qca-nss-drv-wifi-meshmgr' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
             { echo "::error::ath11k no longer depends on the mesh manager module"; exit 1; }
-          grep -q 'CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr=y' config/*.config ||
+          grep -q 'CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr=y' $P/config/*.config ||
             { echo "::error::the mesh manager module is no longer selected"; exit 1; }
           # 401/403/998 are all inside #ifdef CPTCFG_MAC80211_MESH, and that
           # symbol only exists when CONFIG_PACKAGE_MAC80211_MESH is on.  It
           # defaults to y, but a default is not a promise: without this line a
           # build can go green with every mesh hook compiled out.
-          for c in config/*.config; do
+          for c in $P/config/*.config; do
             grep -qx 'CONFIG_PACKAGE_MAC80211_MESH=y' "$c" ||
               { echo "::error::$c does not pin CONFIG_PACKAGE_MAC80211_MESH=y, so the mesh hooks compile out"; exit 1; }
           done
