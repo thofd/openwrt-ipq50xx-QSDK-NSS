@@ -163,10 +163,19 @@ jobs:
           # ipq-wifi pick alone was why the first mesh build failed here.
           sed -i -e '/^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_/d' \
                  -e '/^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$/d' \
-                 -e '/^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$/d' .config
+                 -e '/^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$/d' \
+                 -e '/^CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=/d' .config
           {
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+            # image.mk passes this straight to mksquashfs as -b <n>k, and
+            # passes no -Xdict-size, so the xz dictionary follows the block
+            # size.  Going from the default 256 KiB to 1024 KiB therefore does
+            # two things at once: fewer, larger blocks, and a 1 MiB dictionary
+            # matching a 1 MiB window.  The kernel accepts this - squashfs caps
+            # blocks at SQUASHFS_FILE_MAX_SIZE = 1 MiB, which is exactly 1024,
+            # so this is the largest value that still boots.
+            echo "CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024"
             # A failed run still produced tens of thousands of correct object
             # files, and the next one should not pay for them again.  Set here
             # rather than in the seed so it covers both config profiles.
@@ -187,6 +196,13 @@ jobs:
           grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)=' .config
           grep -qx 'CONFIG_CCACHE=y' .config \
             || { echo "::error::CONFIG_CCACHE did not survive defconfig (is CONFIG_DEVEL=y set?)"; exit 1; }
+          # Same silent-drop hazard as ccache: TARGET_SQUASHFS_BLOCK_SIZE is an
+          # int under TARGET_ROOTFS_SQUASHFS, and an invisible int falls back to
+          # its default (256) without complaining.  Read it back, so a block
+          # size that never took effect cannot look like a successful run that
+          # simply produced the same size as last time.
+          grep -qx 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024' .config \
+            || { echo "::error::CONFIG_TARGET_SQUASHFS_BLOCK_SIZE did not survive defconfig"; grep -E 'BLOCK_SIZE|ROOTFS_SQUASHFS' .config; exit 1; }
           for dev in $DEVICES; do
             grep -q "^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${dev}=y" .config \
               || { echo "MISSING device: ${dev}"; grep -E '^CONFIG_TARGET_' .config; exit 1; }
@@ -684,8 +700,10 @@ jobs:
       # Restored before anything is compiled and saved even when the build
       # fails: a run that dies in package 400 of 900 still leaves the 399
       # before it on disk, and those are what make the next attempt cheap.
-      # The key carries the run id so a save is never a no-op, and the prefix
-      # is what a later run restores from.
+      # Keyed on the commit: rebuilding the same tree is an exact hit and saves
+      # nothing new, while a new commit misses on the key and still restores the
+      # most recent cache through the prefix, which is where the bulk of the
+      # objects come from anyway.
       - name: Restore the compiler cache
         id: ccache
         uses: actions/cache/restore@v4
@@ -831,7 +849,33 @@ jobs:
 
       - name: List what was produced
         if: success()
-        run: ls -lh "$FIRMWARE" && cat "$FIRMWARE"/*.manifest | head -40
+        run: |
+          ls -lh "$FIRMWARE"
+          cat "$FIRMWARE"/*.manifest | head -40
+          # A sysupgrade image is a tarball: kernel plus a squashfs root.  Read
+          # the block size out of the squashfs superblock (offset 12) instead of
+          # trusting the config, and print the split, which is the only way to
+          # see where the bytes actually went.
+          python3 - <<'PY'
+          import glob, os, struct, tarfile
+          comps = {1: 'gzip', 2: 'lzma', 3: 'lzo', 4: 'xz', 5: 'lz4', 6: 'zstd'}
+          for img in sorted(glob.glob(os.path.join(os.environ['FIRMWARE'], '*sysupgrade.bin'))):
+              total = os.path.getsize(img)
+              print('== %s  %d bytes  %.2f MB' % (os.path.basename(img), total, total / 1048576))
+              try:
+                  with tarfile.open(img) as t:
+                      for m in t.getmembers():
+                          note = ''
+                          if m.name.endswith('/root'):
+                              h = t.extractfile(m).read(120)
+                              if h[:4] in (b'hsqs', b'sqsh'):
+                                  bs = struct.unpack_from('<I', h, 12)[0]
+                                  cp = struct.unpack_from('<H', h, 20)[0]
+                                  note = '   [squashfs block=%dK comp=%s]' % (bs // 1024, comps.get(cp, cp))
+                          print('   %-10s %10d bytes  %6.2f MB%s' % (m.name, m.size, m.size / 1048576, note))
+              except tarfile.TarError as exc:
+                  print('   not a tarball: %s' % exc)
+          PY
 
       # A string in config-default only proves the seed says so.  Kconfig drops
       # a symbol it does not know without any diagnostic, so "the seed has it"
