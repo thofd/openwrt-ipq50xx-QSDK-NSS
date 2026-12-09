@@ -85,7 +85,7 @@ index cf3e70f..6d3c848 100644
  }
  
  /*
-@@ -2641,7 +2660,41 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+@@ -2641,7 +2660,53 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
  		return -ENOMEM;
  
  	skb->next = NULL;
@@ -120,7 +120,19 @@ index cf3e70f..6d3c848 100644
 +			return 0;
 +		}
 +
-+		status = nss_wifi_meshmgr_tx_buf(arvif->nss.mesh_handle, skb);
++		/*
++		 * nss_wifi_meshmgr_tx_buf() reports nss_wifi_meshmgr_status_t, and
++		 * this function's status is an nss_tx_status_t.  Two different
++		 * enums, so assigning one to the other is an implicit conversion -
++		 * which the kernel builds with -Werror=enum-conversion.  Spell the
++		 * mapping out instead of casting: only the success value is
++		 * promised to be the same one in both.
++		 */
++		if (nss_wifi_meshmgr_tx_buf(arvif->nss.mesh_handle, skb) ==
++		    NSS_WIFI_MESHMGR_SUCCESS)
++			status = NSS_TX_SUCCESS;
++		else
++			status = NSS_TX_FAILURE;
 +	} else {
 +		status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
 +	}
@@ -128,7 +140,7 @@ index cf3e70f..6d3c848 100644
  	if (status != NSS_TX_SUCCESS)
  		return -EIO;
  
-@@ -2713,6 +2766,19 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2713,6 +2778,19 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	cfg->vdev_id	 = vif->vdev_id;
  	cfg->opmode	 = vif->nss_opmode;
  
