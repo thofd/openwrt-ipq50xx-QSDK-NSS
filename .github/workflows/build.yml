@@ -9,10 +9,14 @@ name: Build NSS images (PZ-L8 + H3C Magic)
 # The cost of that choice is coupling: a broken H3C DTB fails the run and the
 # PZ-L8 images do not get published either.  If that ever becomes annoying,
 # split the device list, not the workflow.
+# Auto-build on push to main was removed on purpose: promoting a reviewed
+# branch (fast-forwarding main) must not silently launch a full 5-device
+# build.  A release is now published explicitly via workflow_dispatch on main
+# (make_release=true, devices=...), so exactly one board is built and tagged.
 on:
-  push:
-    branches: [ main ]
-    paths-ignore: [ 'docs/**', 'README.md', '**.md' ]
+  # push:
+  #   branches: [ main ]
+  #   paths-ignore: [ 'docs/**', 'README.md', '**.md' ]
   pull_request:
     branches: [ main ]
     paths-ignore: [ 'docs/**', 'README.md', '**.md' ]
