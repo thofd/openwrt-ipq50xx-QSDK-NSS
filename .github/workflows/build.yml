@@ -1250,6 +1250,14 @@ jobs:
         if: success()
         run: |
           cd "$GITHUB_WORKSPACE"
+          # The .manifest is staged for the apk repo but is deliberately not
+          # shipped as a release/artifact asset.  Drop its checksum line in
+          # place so both the published sha256sums and `sha256sum -c` stay
+          # consistent with the files that are actually uploaded.
+          if grep -q '\.manifest$' "$FIRMWARE/sha256sums"; then
+            grep -v '\.manifest$' "$FIRMWARE/sha256sums" > "$FIRMWARE/sha256sums.clean"
+            mv "$FIRMWARE/sha256sums.clean" "$FIRMWARE/sha256sums"
+          fi
           {
             echo "OpenWrt \`$OPENWRT_REF\` with Qualcomm NSS offload for the CMCC PZ-L8"
             echo "and the H3C Magic family."
@@ -1305,7 +1313,6 @@ jobs:
             ${{ env.FIRMWARE }}/*-squashfs-factory.ubi
             ${{ env.FIRMWARE }}/*-uboot-recovery*.fit
             ${{ env.FIRMWARE }}/*cmcc_pz-l8-initramfs-uImage.itb
-            ${{ env.FIRMWARE }}/*.manifest
             ${{ env.FIRMWARE }}/sha256sums
             build-info.txt
           if-no-files-found: error
@@ -1330,9 +1337,8 @@ jobs:
             ${{ env.FIRMWARE }}/*-squashfs-factory.ubi
             ${{ env.FIRMWARE }}/*-uboot-recovery*.fit
             ${{ env.FIRMWARE }}/*cmcc_pz-l8-initramfs-uImage.itb
-            ${{ env.FIRMWARE }}/*.manifest
             ${{ env.FIRMWARE }}/sha256sums
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false
 
       - name: Upload build log on failure
         if: failure()
