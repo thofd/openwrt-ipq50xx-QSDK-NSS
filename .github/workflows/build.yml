@@ -172,14 +172,14 @@ jobs:
           {
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
-            # image.mk passes this straight to mksquashfs as -b <n>k, and
-            # passes no -Xdict-size, so the xz dictionary follows the block
-            # size.  Going from the default 256 KiB to 1024 KiB therefore does
-            # two things at once: fewer, larger blocks, and a 1 MiB dictionary
-            # matching a 1 MiB window.  The kernel accepts this - squashfs caps
-            # blocks at SQUASHFS_FILE_MAX_SIZE = 1 MiB, which is exactly 1024,
-            # so this is the largest value that still boots.
-            echo "CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024"
+            # Keep squashfs at the 256 KiB default.  An earlier build raised
+            # this to 1024 KiB to shave ~0.36 MB off the flash image, but the
+            # kernel caches three blocks, so 1024 KiB costs ~2.25 MB MORE RAM
+            # (3 * (1024-256) KiB) on this 256 MB device.  With RAM usage over
+            # 90% that trade is wrong; pin 256 explicitly so defconfig cannot
+            # drift back to a larger value.  See OpenWrt "Saving firmware
+            # space and RAM".
+            echo "CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256"
             # A failed run still produced tens of thousands of correct object
             # files, and the next one should not pay for them again.  Set here
             # rather than in the seed so it covers both config profiles.
@@ -205,7 +205,7 @@ jobs:
           # its default (256) without complaining.  Read it back, so a block
           # size that never took effect cannot look like a successful run that
           # simply produced the same size as last time.
-          grep -qx 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024' .config \
+          grep -qx 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256' .config \
             || { echo "::error::CONFIG_TARGET_SQUASHFS_BLOCK_SIZE did not survive defconfig"; grep -E 'BLOCK_SIZE|ROOTFS_SQUASHFS' .config; exit 1; }
           for dev in $DEVICES; do
             grep -q "^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${dev}=y" .config \
