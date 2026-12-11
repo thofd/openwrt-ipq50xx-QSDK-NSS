@@ -152,6 +152,39 @@ jobs:
           set -euo pipefail
           pzl8-nss/scripts/setup.sh "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
+
+          # Stripping the USB and ext4 stack off the H3C boards.  The RC3000 v1
+          # has no USB port at all - ipq5018-magic-mp02.dtsi declares no usb
+          # node - so kmod-usb3, kmod-usb-xhci-hcd, kmod-usb-dwc3 and
+          # kmod-usb-dwc3-qcom can never be modprobed.  Nothing here mounts
+          # ext4 either: the overlay is UBI/ubifs, and the only reason to have
+          # e2fsprogs on a router is a USB disk.  All five arrive from the
+          # qualcommax target's DEFAULT_PACKAGES (nothing in the installed set
+          # depends on them), and a "-pkg" token in DEVICE_PACKAGES is the
+          # supported way to cancel a default.  Measured on the shipped image:
+          # 0.73 MB of squashfs, none of it reachable.
+          #
+          # The edit is a single substitution on the line every H3C profile
+          # shares, and the count is checked both before and after: a Makefile
+          # that quietly stops matching would otherwise look like a successful
+          # slim build that saved nothing.
+          IMG=target/linux/qualcommax/image/ipq50xx.mk
+          H3C='ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls'
+          n=$(grep -c "$H3C" "$IMG" || true)
+          echo "device profiles carrying the H3C package line: $n"
+          [ "$n" -ge 1 ] ||
+              { echo "::error::$IMG has no ${H3C} line to edit"; exit 1; }
+          # Append to the match instead of rewriting the line: the real line
+          # ends in a backslash continuation, and a sed expression that has to
+          # carry that backslash through both pattern and replacement is the
+          # kind of thing that breaks silently.  "&" is the whole match, so the
+          # trailing continuation and the two lines after it stay as they are.
+          sed -i "s#$H3C#& -kmod-usb3 -kmod-usb-xhci-hcd -kmod-usb-dwc3 -kmod-usb-dwc3-qcom -kmod-fs-ext4 -e2fsprogs#" "$IMG"
+          m=$(grep -c -- '-kmod-fs-ext4' "$IMG" || true)
+          [ "$m" -eq "$n" ] ||
+              { echo "::error::the USB/ext4 drop landed $m times, expected $n"; exit 1; }
+          grep -n -- '-kmod-fs-ext4' "$IMG"
+
           # setup.sh has just run a single-device defconfig, which installs that
           # device's board data as =y (the target metadata gives every package a
           # "default y if DEFAULT_<pkg>" and the device symbol selects it).
@@ -180,6 +213,14 @@ jobs:
             # drift back to a larger value.  See OpenWrt "Saving firmware
             # space and RAM".
             echo "CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256"
+            # vmlinux exports the symbol table of every EXPORT_SYMBOL in the
+            # kernel whether or not something here loads it.  Every module in
+            # this image is built from this tree, so nothing outside can be
+            # relying on those entries: strip the unused ones and the LZMA'd
+            # kernel gets ~0.1-0.2 MB smaller for free.  Logged below instead of
+            # asserted, because a symbol this tree does not know would simply be
+            # dropped by kconfig, which is harmless.
+            echo "CONFIG_STRIP_KERNEL_EXPORTS=y"
             # A failed run still produced tens of thousands of correct object
             # files, and the next one should not pay for them again.  Set here
             # rather than in the seed so it covers both config profiles.
@@ -198,6 +239,7 @@ jobs:
           } >> .config
           make defconfig
           grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)=' .config
+          grep -E '^CONFIG_(STRIP_KERNEL_EXPORTS|USE_MKLIBS)=' .config || true
           grep -qx 'CONFIG_CCACHE=y' .config \
             || { echo "::error::CONFIG_CCACHE did not survive defconfig (is CONFIG_DEVEL=y set?)"; exit 1; }
           # Same silent-drop hazard as ccache: TARGET_SQUASHFS_BLOCK_SIZE is an
@@ -287,6 +329,27 @@ jobs:
         run: |
           set -eu
           git clone --depth 1 "$ARGON_REPO" openwrt/package/luci-theme-argon
+
+          # Argon is a theme, and the only thing it needs beyond LuCI is wget:
+          # its wallpaper picker fetches JPEGs from an online API, so its
+          # Makefile asks for +wget-ssl.  That one dependency drags in the whole
+          # OpenSSL stack - libcrypto.so.3 is 3.9 MB on disk, and the three
+          # files together cost 1.56 MB of squashfs once compressed - while
+          # curl, uclient-fetch, wpad and apk all already run on mbedTLS.  Swap
+          # it for the no-TLS variant: the theme and every LuCI page keep
+          # working, and only the online wallpaper list stops loading.
+          # Guarded, because a package name that does not resolve makes kconfig
+          # silently drop the theme (unmet dependency) rather than fail, and a
+          # missing theme looks exactly like a successful build.
+          WGET_MK=$(ls openwrt/feeds/packages/net/wget/Makefile 2>/dev/null || true)
+          if [ -n "$WGET_MK" ] && grep -q '^define Package/wget-nossl' "$WGET_MK"; then
+            sed -i 's/+wget-ssl/+wget-nossl/' openwrt/package/luci-theme-argon/Makefile
+            grep -q '+wget-nossl' openwrt/package/luci-theme-argon/Makefile ||
+                { echo "::error::argon/Makefile no longer carries +wget-ssl to swap"; exit 1; }
+            echo "argon: +wget-nossl - the openssl stack stays out of the image"
+          else
+            echo "::warning::no wget-nossl in this tree, keeping wget-ssl (+1.56 MB)"
+          fi
 
           # Tracking master, so record what that actually was for this image.
           ARGON_COMMIT=$(git -C openwrt/package/luci-theme-argon \
@@ -880,6 +943,20 @@ jobs:
               except tarfile.TarError as exc:
                   print('   not a tarball: %s' % exc)
           PY
+
+          # The whole point of the drops above is what is NOT in the image, and
+          # "the dependency disappeared" is a claim about kconfig, not about the
+          # rootfs.  Check the manifest: a package that comes back means the
+          # saving did not happen, and a release that quietly ships 9 MB less
+          # overlay space is exactly the bug this is meant to prevent.
+          for p in libopenssl3 libssl3 wget-ssl htop iperf3 libiperf3 curl \
+                   libcurl4 kmod-fs-ext4 e2fsprogs kmod-usb3 kmod-usb-xhci-hcd; do
+            if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
+              echo "::error::${p} is still in the image - the drop regressed"
+              exit 1
+            fi
+          done
+          echo "slimming: none of the dropped packages came back"
 
       # A string in config-default only proves the seed says so.  Kconfig drops
       # a symbol it does not know without any diagnostic, so "the seed has it"
