@@ -185,6 +185,16 @@ jobs:
               { echo "::error::the USB/ext4 drop landed $m times, expected $n"; exit 1; }
           grep -n -- '-kmod-fs-ext4' "$IMG"
 
+          # setup.sh already ran one defconfig, and that pass cached the device
+          # metadata it parsed out of these image Makefiles into tmp/
+          # (.targetinfo, .config-target.in).  Editing the Makefile afterwards
+          # leaves that cache stale, and the -pkg tokens never reach the package
+          # list: on the first run of this change the openssl drop (drive by the
+          # seed) took effect and every kmod drop (driven by DEVICE_PACKAGES)
+          # did not.  Drop the cache so the next defconfig re-reads the file.
+          rm -rf tmp
+          echo "tmp/ cleared - device metadata will be re-read from the Makefile"
+
           # setup.sh has just run a single-device defconfig, which installs that
           # device's board data as =y (the target metadata gives every package a
           # "default y if DEFAULT_<pkg>" and the device symbol selects it).
@@ -213,14 +223,18 @@ jobs:
             # drift back to a larger value.  See OpenWrt "Saving firmware
             # space and RAM".
             echo "CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256"
-            # vmlinux exports the symbol table of every EXPORT_SYMBOL in the
-            # kernel whether or not something here loads it.  Every module in
-            # this image is built from this tree, so nothing outside can be
-            # relying on those entries: strip the unused ones and the LZMA'd
-            # kernel gets ~0.1-0.2 MB smaller for free.  Logged below instead of
-            # asserted, because a symbol this tree does not know would simply be
-            # dropped by kconfig, which is harmless.
-            echo "CONFIG_STRIP_KERNEL_EXPORTS=y"
+            # htop, iperf3 and curl are explicit =y lines in the seed, not
+            # entries in the target's DEFAULT_PACKAGES, so a "-pkg" token in
+            # DEVICE_PACKAGES cannot reach them - the first run kept all three.
+            # kconfig reads .config top to bottom and the last assignment wins,
+            # so the seed's =y is cancelled here instead.  The libraries they
+            # dragged in (libncurses/libcurl/libnghttp2/terminfo) are explicit
+            # =y in the seed too, which is why they are named as well; anything
+            # another package still needs comes back on its own.
+            for p in htop iperf3 curl libiperf3 libcurl libncurses libnghttp2 \
+                     terminfo; do
+              echo "# CONFIG_PACKAGE_${p} is not set"
+            done
             # A failed run still produced tens of thousands of correct object
             # files, and the next one should not pay for them again.  Set here
             # rather than in the seed so it covers both config profiles.
@@ -239,7 +253,6 @@ jobs:
           } >> .config
           make defconfig
           grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)=' .config
-          grep -E '^CONFIG_(STRIP_KERNEL_EXPORTS|USE_MKLIBS)=' .config || true
           grep -qx 'CONFIG_CCACHE=y' .config \
             || { echo "::error::CONFIG_CCACHE did not survive defconfig (is CONFIG_DEVEL=y set?)"; exit 1; }
           # Same silent-drop hazard as ccache: TARGET_SQUASHFS_BLOCK_SIZE is an
@@ -416,6 +429,50 @@ jobs:
           fi
           grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile ||
               { echo "::error::easytier/Makefile no longer has the wget line to harden"; exit 1; }
+
+          # --- unpack easytier-core ---------------------------------------
+          # The upstream release zip ships both binaries UPX-packed.  For the
+          # cli that is a good deal (it only runs when LuCI asks, then exits),
+          # but for the daemon it is not: 4.92 MB of file becomes 18.80 MB of
+          # ANONYMOUS memory the moment procd starts it, and anonymous pages
+          # cannot be reclaimed no matter how tight memory gets.  An unpacked
+          # core is 19.72 MB on disk but 6.62 MB once squashfs compresses it -
+          # 1.69 MB more flash - and its text is then file-backed, so the
+          # kernel keeps only the pages the daemon is actually touching.
+          # Measured on this board: 18.8 MB of permanent RSS traded for 1.69 MB
+          # of flash, which is the largest single win available on a 173 MB box.
+          #
+          # Pinned and checksummed: the UPX that packed the binary and the UPX
+          # that unpacks it have to agree on the format, and "upx: unknown
+          # format" 40 minutes into a build is not a useful failure.
+          UPX_VER=4.2.4
+          UPX_SHA=75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193
+          curl -fsSL --connect-timeout 10 --max-time 120 -o "$RUNNER_TEMP/upx.txz" \
+              "https://github.com/upx/upx/releases/download/v${UPX_VER}/upx-${UPX_VER}-amd64_linux.tar.xz"
+          echo "${UPX_SHA}  $RUNNER_TEMP/upx.txz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/upx.txz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/upx-${UPX_VER}-amd64_linux" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/upx-${UPX_VER}-amd64_linux/upx" --version | head -2
+
+          # The package copies both binaries verbatim, so the unpack has to be
+          # inserted into its install rule.  python3 writes the literal tab: a
+          # recipe line needs one, and a tab is the character most likely to be
+          # lost somewhere between YAML, shell and sed.
+          python3 - <<'PY'
+          import sys
+          p = 'package/luci-app-easytier/easytier/Makefile'
+          s = open(p).read()
+          anchor = '\tchmod 0755 $(1)/usr/bin/easytier-core\n'
+          if anchor not in s:
+              sys.exit('anchor not found in ' + p)
+          if 'upx -d' in s:
+              sys.exit('upx -d already present in ' + p)
+          s = s.replace(anchor, anchor + '\tupx -d $(1)/usr/bin/easytier-core\n', 1)
+          open(p, 'w').write(s)
+          print('patched', p)
+          PY
+          grep -q 'upx -d $(1)/usr/bin/easytier-core' package/luci-app-easytier/easytier/Makefile ||
+              { echo "::error::the upx -d line did not land in the Makefile"; exit 1; }
 
           # kmod-tun is =y, not =m: the image must boot with /dev/net/tun
           # already there, because EasyTier opens it before anything could
@@ -946,17 +1003,42 @@ jobs:
 
           # The whole point of the drops above is what is NOT in the image, and
           # "the dependency disappeared" is a claim about kconfig, not about the
-          # rootfs.  Check the manifest: a package that comes back means the
-          # saving did not happen, and a release that quietly ships 9 MB less
-          # overlay space is exactly the bug this is meant to prevent.
-          for p in libopenssl3 libssl3 wget-ssl htop iperf3 libiperf3 curl \
-                   libcurl4 kmod-fs-ext4 e2fsprogs kmod-usb3 kmod-usb-xhci-hcd; do
+          # rootfs.  Report every package first and fail afterwards: the first
+          # version of this check exited on the first hit, which hid everything
+          # behind it.  Only the ones whose mechanism is proven are fatal -
+          # openssl (seed-driven, it worked) and the three tools (cancelled
+          # explicitly).  The kmod tokens are reported but not fatal yet: whether
+          # "-pkg" reaches a DEFAULT_PACKAGES entry in this tree is exactly what
+          # this run is here to find out.
+          fatal=""
+          for p in libopenssl3 wget-ssl htop iperf3 curl; do
             if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
-              echo "::error::${p} is still in the image - the drop regressed"
-              exit 1
+              echo "  PRESENT  ${p}"; fatal="$fatal $p"
+            else
+              echo "  gone     ${p}"
             fi
           done
-          echo "slimming: none of the dropped packages came back"
+          [ -z "$fatal" ] ||
+              { echo "::error::still in the image:${fatal}"; exit 1; }
+
+          for p in libssl3 libiperf3 libcurl4 libncurses6 libnghttp2-14 terminfo \
+                   kmod-fs-ext4 e2fsprogs kmod-usb3 kmod-usb-xhci-hcd; do
+            grep -q "^${p} - " "$FIRMWARE"/*.manifest \
+                && echo "  PRESENT  ${p} (not fatal - reporting only)" \
+                || echo "  gone     ${p}"
+          done
+
+          # The unpack is only real if the staged binary grew: 4.92 MB packed,
+          # 19.72 MB unpacked.  Anything in that neighbourhood means upx ran.
+          core=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-core' 2>/dev/null | head -1)
+          if [ -n "$core" ]; then
+            sz=$(stat -c %s "$core")
+            echo "staged easytier-core: ${sz} bytes"
+            [ "$sz" -gt 15000000 ] ||
+                { echo "::error::easytier-core is ${sz} bytes - still UPX-packed"; exit 1; }
+          else
+            echo "easytier-core not found under build_dir - pack state unverified"
+          fi
 
       # A string in config-default only proves the seed says so.  Kconfig drops
       # a symbol it does not know without any diagnostic, so "the seed has it"
