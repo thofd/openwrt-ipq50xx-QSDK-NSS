@@ -1040,6 +1040,17 @@ jobs:
             echo "easytier-core not found under build_dir - pack state unverified"
           fi
 
+          # What the image is supposed to carry is core + LuCI, and nothing
+          # else: easytier-web is a second server binary with its own web UI,
+          # and CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is what decides it.  The
+          # kconfig check above proves the symbol is off; this proves the file
+          # is not in the rootfs, which is the thing that actually ships.
+          if find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-web*' 2>/dev/null | grep -q .; then
+            echo "::error::easytier-web is in the image - it must not be"
+            exit 1
+          fi
+          echo "easytier: core + cli in, web console out"
+
       # A string in config-default only proves the seed says so.  Kconfig drops
       # a symbol it does not know without any diagnostic, so "the seed has it"
       # and "the kernel has it" are different claims - the RC3000 v3 shipped
@@ -1417,48 +1428,62 @@ jobs:
             grep -v '\.manifest$' "$FIRMWARE/sha256sums" > "$FIRMWARE/sha256sums.clean"
             mv "$FIRMWARE/sha256sums.clean" "$FIRMWARE/sha256sums"
           fi
+          # 这一段只写 RC3000 v1 这一块板子上的事。给刷机的人看的东西里，PZ-L8 的
+          # U-Boot 恢复页、其他 revision 的机型对照、profile 号与丝印错位的来龙去脉，
+          # 都与这块板子无关，写进去只是噪音。
+          #
+          # 正文用引用式 heredoc（定界符带引号），这样正文里的反引号和 $ 不会被 shell
+          # 当成命令或变量；只有版本号一处需要展开，单独用 echo 拼进去。
           {
-            echo "OpenWrt \`$OPENWRT_REF\` with Qualcomm NSS offload for the CMCC PZ-L8"
-            echo "and the H3C Magic family."
-            echo
-            echo "| file | device | use |"
-            echo "|---|---|---|"
-            echo "| \`*cmcc_pz-l8-squashfs-sysupgrade.bin\` | PZ-L8 | upgrading a router that already runs OpenWrt - \`sysupgrade -n\` |"
-            echo "| \`*cmcc_pz-l8-uboot-recovery.fit\` | PZ-L8 | **the U-Boot web recovery at 192.168.10.10** - the only file that page accepts |"
-            echo "| \`*cmcc_pz-l8-uboot-recovery-116m.fit\` | PZ-L8 | same page, but **also writes the 110M partition table** to convert a genuine A/B factory board (see [docs/RECOVERY.md](docs/RECOVERY.md); can brick on power loss mid-write) |"
-            echo "| \`*cmcc_pz-l8-squashfs-factory.ubi\` | PZ-L8 | a forced \`sysupgrade -n -F\` from a vendor image, which writes it with \`ubiformat\` |"
-            echo "| \`*cmcc_pz-l8-initramfs-uImage.itb\` | PZ-L8 | boots from RAM without touching flash, for recovery |"
-            echo "| \`*h3c_magic-nx30-*\` | H3C Magic NX30 | \`sysupgrade -n\`, or \`-F\` the factory.ubi from stock firmware |"
-            echo "| \`*h3c_magic-rc3000v2-HW-A-*\` | H3C Magic RC3000 **HW-A** (repo profile v2) | same |"
-            echo "| \`*h3c_magic-rc3000v1-HW-B-*\` | H3C Magic RC3000 **HW-B** (repo profile v1) | same |"
-            echo "| \`*h3c_magic-rc3000v3-HW-C-*\` | H3C Magic RC3000 **HW-C** (repo profile v3) | same |"
-            echo
-            echo "The RC3000 file names carry both numbers, because the repo"
-            echo "profile and the silkscreen disagree: v2 is HW-A, v1 is HW-B,"
-            echo "v3 is HW-C.  So \`rc3000v2-HW-A\` is profile v2 on an HW-A board."
-            echo "The image itself still reports the v-number, which is what"
-            echo "\`sysupgrade\` checks."
-            echo
-            echo "PZ-L8 default LAN address is **192.168.10.1**. The H3C boards are"
-            echo "flashed with the FlyFish-go U-Boot in place; see [docs/H3C.md](docs/H3C.md)."
-            echo
-            echo "Includes [SONiC fullcone NAT](https://github.com/mufeng05/openwrt-sonic-fullcone),"
-            echo "**off by default**: tick Fullcone NAT under Network > Firewall > General"
-            echo "Settings, then in the wan zone's settings."
-            echo
-            echo "The PZ-L8 U-Boot page does **not** take a \`.ubi\`: it runs"
-            echo "\`source \$imgaddr:script\` on the upload, so a raw image reports"
-            echo "success and writes nothing. Use the \`.fit\`. Both routes, and the"
-            echo "flash layout, are in [docs/RECOVERY.md](docs/RECOVERY.md)."
-            echo
-            echo '```'
-            cat build-info.txt
-            echo '```'
-            echo
-            echo "sha256:"
-            echo '```'
-            cat "$FIRMWARE/sha256sums"
-            echo '```'
+          echo 'OpenWrt `'"$OPENWRT_REF"'` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬件加速'
+          echo
+          cat <<'EOF'
+          ## 本版内容
+
+          - **EasyTier 2.7.0**：`easytier-core` 守护进程 + `luci-app-easytier` 配置界面，入口在 LuCI 的 **VPN → EasyTier**
+          - **不含 `easytier-web`**：Web 控制台是另一份独立二进制（十几 MB），本固件不带
+          - `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
+          - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
+
+          ## 下载哪个
+
+          | 文件 | 什么时候用 |
+          |---|---|
+          | `...rc3000v1-HW-B-squashfs-sysupgrade.bin` | 路由器已经在跑 OpenWrt |
+          | `...rc3000v1-HW-B-squashfs-factory.ubi` | 路由器还是原厂固件 |
+
+          ## 刷机
+
+          前置条件：**先刷 FlyFish-go 的 U-Boot**。原厂 U-Boot 的网页升级只接受带 H3C 校验头的固件，刷不了这里的文件。
+
+          ```sh
+          # 已经在跑 OpenWrt
+          sysupgrade -n openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-sysupgrade.bin
+
+          # 原厂固件 + 第三方 U-Boot
+          sysupgrade -n -F openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-factory.ubi
+          ```
+
+          `-n` 表示不保留旧配置。跨版本升级建议不带配置，刷完重新设一遍。
+
+          ## 刷完之后
+
+          1. 浏览器打开 `http://192.168.1.1`，首次登录没有密码
+          2. 配 EasyTier：**VPN → EasyTier**，打开开关，填网络名和密钥，保存并应用
+          3. 看组网状态：同一页的「连接信息」，对端、路由、连接器都在那里
+          EOF
+          echo
+          echo '## 校验'
+          echo
+          echo '```'
+          cat "$FIRMWARE/sha256sums"
+          echo '```'
+          echo
+          echo '## 构建信息'
+          echo
+          echo '```'
+          cat build-info.txt
+          echo '```'
           } > release-notes.md
           cat release-notes.md
 
@@ -1488,7 +1513,7 @@ jobs:
         uses: softprops/action-gh-release@v3.0.3
         with:
           tag_name: build-${{ env.DATE }}
-          name: NSS images ${{ env.DATE }}
+          name: RC3000 v1 固件 ${{ env.DATE }}
           body_path: release-notes.md
           make_latest: true
           files: |
