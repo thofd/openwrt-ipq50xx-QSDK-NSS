@@ -24,10 +24,14 @@
 # regardless - worth about +50 % here, at the cost of ignoring what 25 other
 # networks are asking for.
 #
-# 5 GHz is fixed at channel 36 / HE160. That segment covers DFS spectrum, so
-# hostapd runs a 62 s channel-availability check before the first beacon on
-# every boot, and radar can move it later. Both are the price of 160 MHz on
-# this board; HE80 removes them and costs about a third of the throughput.
+# 5 GHz is pinned to channel 36 with HE80.  That block (36-48) sits inside
+# 5150-5250, which requires no DFS and therefore no channel-availability
+# check: the AP beacons as soon as the radio is up.  What does take time is the
+# radio itself - ath11k hands the data path over to NSS about 25 s into boot
+# (see the note in /etc/modules.d/32-qca-nss-drv), so 5 GHz shows up roughly
+# half a minute in on every boot and nothing in this file can shorten that.
+# HE160 would also cover 52-64 and put a 62 s CAC on top of it, for a third
+# more throughput on a 2x2 radio - not worth it.
 
 config wifi-device 'radio0'
 	option type 'mac80211'
@@ -63,35 +67,19 @@ config wifi-iface 'default_radio1'
 	option encryption 'psk2+ccmp'
 	option key '12345678'
 
-# 802.11s, shipped off.  Enable it on two or more boards and they form one
-# bridged segment with no cable between them:
+# 802.11s 未预置。这个镜像只带 2.4G / 5G 两个 AP，LuCI 的「无线」页里不会
+# 多出一个 mesh 接口。需要时自己加一个 mode='mesh' 的 wifi-iface，并且必须
+# 把该射频的 channel 钉死（mesh 点跟随所属射频的信道，不能挂在 ACS 上）：
 #
-#   uci set wireless.radio0.channel='6'      # see below - not optional
-#   uci set wireless.mesh0.disabled='0'
+#   uci set wireless.radio0.channel='6'
+#   uci set wireless.mesh0=wifi-iface
+#   uci set wireless.mesh0.device='radio0'
+#   uci set wireless.mesh0.mode='mesh'
+#   uci set wireless.mesh0.mesh_id='<自己的 mesh id>'
+#   uci set wireless.mesh0.encryption='sae'
+#   uci set wireless.mesh0.key='<自己的 key>'
 #   uci commit wireless && wifi reload
 #
-# The channel line is the one people leave out, and leaving it out does not
-# fail loudly: with channel='auto' wpa_supplicant logs one line
-# ("phy0-mesh0: Could not join mesh"), the iface stays UP with no carrier, and
-# nothing else complains.  A mesh point takes the radio's channel, so it cannot
-# ride an ACS radio - pinning the channel is the price of having mesh at all on
-# this band, and it is why radio0 above stays 'auto' by default.
-#
-# radio0 (2.4 GHz) carries this, and both radios are handed to NSS on this image
-# (/etc/modules.d/34-ath11k-nss), so the mesh vdev forwards through
-# nss_wifi_meshmgr instead of the host.  If 802.11s turns out broken there, set
-# nss_offload_mask=2 nss_refill_hold=2 in that file and radio0 goes back to the
-# host path - which is how 802.11s worked before the mesh offload landed.
-#
-# mesh_id and key are public in this repository, exactly like the two keys
-# above: change them before you rely on this, or any other board flashed with
-# this image that has mesh enabled will join your segment.  SAE rather than an
-# open mesh for the same reason - an open 802.11s link accepts anyone.
-config wifi-iface 'mesh0'
-	option device 'radio0'
-	option network 'lan'
-	option mode 'mesh'
-	option mesh_id 'pzl8-mesh'
-	option encryption 'sae'
-	option key '12345678'
-	option disabled '1'
+# 原来这里带着一个 disabled 的 mesh0（mesh_id 'pzl8-mesh'）。禁用的 vif 一样
+# 会在 LuCI 里占一行，而且它的 mesh vdev 仍会在射频起来时尝试 alloc —— 失败会
+# 重试，平白拖慢开机时无线就绪的时间。需要 mesh 就按上面的方式显式建。

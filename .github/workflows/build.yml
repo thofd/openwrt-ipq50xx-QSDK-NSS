@@ -273,6 +273,15 @@ jobs:
             echo "::error::global ipq-wifi pick found - board data must come from DEVICE_PACKAGES only"
             exit 1
           fi
+          # The shipped wireless config used to carry a disabled 802.11s vif.
+          # Even disabled it occupies a row in LuCI and its mesh vdev is still
+          # offered to the radio at bring-up, so it is gone: a board that wants
+          # mesh should create it explicitly, with its channel pinned.
+          if grep -q "config wifi-iface 'mesh0'" files/etc/config/wireless; then
+            echo "::error::mesh0 is back in the shipped wireless config - it shows up in LuCI"
+            exit 1
+          fi
+          echo "  ok   no mesh vif in the shipped wireless config"
 
       # The image has to name the directory its own packages will be published
       # under, so the tag is decided before the build rather than in the
@@ -592,12 +601,27 @@ jobs:
               + indent + 'fi'
           )
           s = s[:start] + block + s[end:]
+
+          # A full network reload rebuilds br-lan, and the wireless vifs are
+          # re-evaluated with it.  On this board that is exactly where the
+          # 5 GHz BSS goes away and comes back, which reads as "5 GHz takes
+          # forever to appear" - on top of the ~25 s ath11k hands the data
+          # path to NSS anyway.  The only change here is one new interface,
+          # so bring just that one up and leave br-lan alone; the reload
+          # stays as a fallback for when ifup cannot do it.
+          old = '[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1'
+          must(old in s, 'the network reload is gone from ' + INIT)
+          new = ('[ -n "$(uci changes network)" ] && uci commit network && '
+                 '{ ifup EasyTier >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1; }')
+          s = s.replace(old, new)
+          print('network reload -> ifup EasyTier: %d site(s)' % s.count('ifup EasyTier'))
           write(INIT, s)
 
           s = read(INIT)
-          for mark in ('nss-boot-pending', 'mtu=1400', 'network.EasyTier.device'):
+          for mark in ('nss-boot-pending', 'mtu=1400', 'network.EasyTier.device',
+                       'ifup EasyTier'):
               must(mark in s, 'patch did not land: ' + mark)
-          print('init patched: NSS wait, mtu fallback, idempotent interface')
+          print('init patched: NSS wait, mtu fallback, idempotent interface, ifup')
           PY
           bash -n package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier
           echo "  ok   init script still parses"
@@ -1574,6 +1598,7 @@ jobs:
           - **不含 `easytier-web`**：Web 控制台是另一份独立二进制（十几 MB），本固件不带
           - `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
           - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
+          - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
 
           ## 本版为「开 EasyTier 后 WiFi 掉速」所做的改动
 
@@ -1583,7 +1608,15 @@ jobs:
           - **`network.EasyTier` 改为幂等**：接口已存在且指向同一个 tun 与 IP 就不删不建，少掉每次开机的一次整份 network reload
           - **新增 `/etc/sysctl.d/45-easytier.conf`**：隧道 socket 收发缓冲上限提到 8 MB（内核默认 208 KiB，600 Mbit/s × 30 ms 的 BDP 约 2.2 MB，缓冲先满就先丢包）、`tcp_mtu_probing=1`（防 PMTU 黑洞）、`tcp_slow_start_after_idle=0`
 
+          - **`network.EasyTier` 只 `ifup`，不再整份 reload**：原来建好接口后跑 `/etc/init.d/network reload`，会把 br-lan 重建一遍，无线 vif 跟着重新评估——5G 的 BSS 就在那一刻消失再回来
+
           以上全部是**默认值**，LuCI 里仍可逐项改回；sysctl 那份直接改文件即可。
+
+          ## 关于 5G 要等一会儿才出现
+
+          这是平台时序，不是本版引入的：ath11k 在开机约 **25 秒**时把数据面交给 NSS（说明写在 `/etc/modules.d/32-qca-nss-drv` 里），射频在那之后才真正能收能发，hostapd 的 BSS 也就等到那时才开始发 beacon。本版能做的是**不额外再把它打断一次**——上面那条 `ifup` 改动就是为这个。
+
+          5G 固定在信道 36 + HE80（5150–5250，免 DFS），所以没有雷达检测那 60 秒。如果实测超过一分钟还不出现，那是 handover 失败而不是慢，跑一次 `sh /tmp/5g-boot-diag.sh` 看时间线就能定位。
 
           ## 下载哪个
 
