@@ -73,10 +73,13 @@ jobs:
           rm -rf tmp
 
           # 追加配置项 -> defconfig -> 逐条核对；选项和期望值都在 fix/config/ 里。
-          bash "$GITHUB_WORKSPACE/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" main
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" main
 
           # 出厂无线配置里不能有 mesh 接口（禁用的也算，它会在 LuCI 里占一行）。
-          if grep -q "config wifi-iface 'mesh0'" "$GITHUB_WORKSPACE/files/etc/config/wireless"; then
+          # 路径不存在时也要报错，否则 grep 找不到文件会当成"没有 mesh"静默通过。
+          wifi=$GITHUB_WORKSPACE/pzl8-nss/files/etc/config/wireless
+          [ -f "$wifi" ] || { echo "::error::找不到出厂无线配置：$wifi"; exit 1; }
+          if grep -q "config wifi-iface 'mesh0'" "$wifi"; then
             echo "::error::出厂无线配置里又出现 mesh0"
             exit 1
           fi
@@ -132,10 +135,10 @@ jobs:
         run: |
           set -euo pipefail
           # 拉包、验版本与资产、取 UPX、打 fix/patches/easytier/*.patch —— 细节都在 fix/ 里。
-          bash "$GITHUB_WORKSPACE/fix/easytier.sh" "$GITHUB_WORKSPACE/openwrt"
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/easytier.sh" "$GITHUB_WORKSPACE/openwrt"
 
           # 选中 kmod-tun / easytier / LuCI 界面，显式关掉 web 控制台，再核对一遍。
-          bash "$GITHUB_WORKSPACE/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" easytier
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" easytier
       - name: 校验必需配置项
         run: |
           cd openwrt
@@ -457,7 +460,7 @@ jobs:
       - name: 生成发布说明
         run: |
           cd "$GITHUB_WORKSPACE"
-          bash fix/release-notes.sh "$FIRMWARE" release-notes.md
+          bash pzl8-nss/fix/release-notes.sh "$FIRMWARE" release-notes.md
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
