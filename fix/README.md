@@ -5,6 +5,7 @@
 ```
 fix/
 ├── apply.sh                     打补丁 + 核对关键行
+├── check-5g.sh                  守住出厂 5G 配置：非 DFS 频宽/信道 + 有效国家码
 ├── config.sh                    往 .config 追加选项 + defconfig + 核对
 ├── easytier.sh                  拉 EasyTier、验版本、取 UPX、打补丁
 ├── release-notes.sh             用 release-notes.md 渲染发布说明
@@ -34,6 +35,16 @@ fix/
 | 0002 | `mtu=1400`、`multi_thread=1`、`multi_thread_count=2` | `mtu` 空值时用的是 core 内置的 1380（每个隧道字节多 7% 包数、易撞 PMTU 黑洞）；2.7.0 上游默认开多线程，但这份脚本空值时会显式传 `--multi-thread false`，等于 2 核跑单核 |
 | 0003 | 等 `/etc/nss-boot-pending` 消失再动网络 | `nss-offload` 与本脚本同为 `START=99`，原来 5 秒后就重载 network/firewall，正好打断它 25 秒的自检；一旦被判成 LAN 不通就写 `/etc/nss-disabled`，此后整机走 CPU，WiFi 吞吐腰斩 |
 | 0003 | `network.EasyTier` 幂等 + 只 `ifup` | 每次开机 delete 再 create 必留 uci changes，随后那次整份 reload 会重建 br-lan，5G 的 BSS 消失再回来 |
+
+## 5G 的两处改动（来自上游 Quens 的实测结论）
+
+上游 `docs/FINDINGS.md` 的记录：5G 在 160 MHz / DFS 信道上下文下 mac80211 拒绝扫描
+（`Resource busy`），hostapd 还要跑 62 秒 CAC；降到 HE80 / 36–48 后扫描正常。
+
+- `check-5g.sh` 在构建时断言出厂无线配置是 `HE80 / 36 / CN`，回退就红灯；
+- `files/etc/uci-defaults/98-5g-non-dfs` 在刷机或升级后修正**保留下来的旧配置**：
+  只在国家码为空/世界域、频宽含 160、信道落在 52–144 时改动，其余（SSID、密钥、
+  用户显式设置的国家码）原样保留。
 
 ## 已删掉的旧改法（别再加回来）
 

@@ -84,6 +84,10 @@ jobs:
             exit 1
           fi
           echo "  出厂无线配置无 mesh 接口"
+
+          # 5G 必须是非 DFS 的 HE80/36 + 有效国家码，否则 mac80211 拒绝扫描、
+          # hostapd 还要跑 62 秒 CAC（上游 Quens 的实测结论）。
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/check-5g.sh"               "$GITHUB_WORKSPACE/pzl8-nss/files/etc/config/wireless"
       - name: 添加 SONiC fullcone NAT
         env:
           FULLCONE_REPO: https://github.com/mufeng05/openwrt-sonic-fullcone

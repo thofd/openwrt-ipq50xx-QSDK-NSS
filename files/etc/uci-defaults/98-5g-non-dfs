@@ -1,0 +1,56 @@
+#!/bin/sh
+# 升级后修正 5G 的监管域与频宽，其余无线设置（SSID、密钥、网络）原样保留。
+#
+# 上游 Quens 项目的实测结论：
+#   - country 00（世界域）把 5G 拆成两段 80M，上半段 DFS + passive scan；
+#   - 160 MHz 没有任何一段不含 DFS，mac80211 在 DFS 信道上下文直接拒绝扫描
+#     （iw scan = Resource busy (-16)，LuCI 信道分析只剩自己），hostapd 还要
+#     跑 62 秒 CAC 才发 beacon；
+#   - HE80 / 36-48 或 149-161 没有这个问题，且不需要动 NSS 卸载。
+#
+# uci-defaults 在 sysupgrade 保留配置后依然会执行，所以旧的 /etc/config/wireless
+# 也会被纠正；这是只改两项的"最小修正"，不会覆盖用户自己的 SSID / 密钥。
+[ -f /etc/config/wireless ] || exit 0
+
+# 按 band 找 5G 段，不依赖 section 一定叫 radio1
+sect=$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)\.band=5g$/\1/p' | head -1)
+[ -n "$sect" ] || sect=radio1
+uci -q get "wireless.$sect" >/dev/null 2>&1 || exit 0
+
+changed=0
+
+# 只在没设或设成世界域时才写 CN；用户显式设了别的国家就尊重它
+country=$(uci -q get "wireless.$sect.country" 2>/dev/null)
+case "${country:-}" in
+  ''|00|world|WORLD)
+    uci -q set "wireless.$sect.country=CN"
+    changed=1
+    ;;
+esac
+
+# 160 MHz 一定含 DFS，直接降回 HE80，扫描和开机都不再等 CAC
+htmode=$(uci -q get "wireless.$sect.htmode" 2>/dev/null)
+case "$htmode" in
+  *160*)
+    uci -q set "wireless.$sect.htmode=HE80"
+    changed=1
+    ;;
+esac
+
+# 信道落在 DFS 段（52-64 / 100-144）时也移回非 DFS 的 36
+channel=$(uci -q get "wireless.$sect.channel" 2>/dev/null)
+case "$channel" in
+  ''|auto) : ;;
+  *)
+    if [ "$channel" -ge 52 ] 2>/dev/null && [ "$channel" -le 144 ] 2>/dev/null; then
+      uci -q set "wireless.$sect.channel=36"
+      changed=1
+    fi
+    ;;
+esac
+
+if [ "$changed" -eq 1 ]; then
+  uci commit wireless
+  logger -t 5g-fix "5G 已切到非 DFS 的 HE80/36 与 country CN（扫描与开机等待）" 2>/dev/null || true
+fi
+exit 0

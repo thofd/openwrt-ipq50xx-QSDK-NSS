@@ -8,6 +8,14 @@ OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬
 - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
 - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
 
+## 本版修的 5G 问题
+
+上游 Quens 项目的实测结论：5G 在 160 MHz / DFS 信道下，mac80211 会直接拒绝扫描（`iw scan` 返回 `Resource busy`），LuCI 的信道分析只剩本地 AP；hostapd 还要先跑 62 秒雷达检测才发 beacon。HE80 + 36–48 + 国家码 CN 没有这两个问题。
+
+- 出厂配置固定 `HE80 / 信道 36 / country CN`，构建时加断言，防止回退到 160 MHz 或 DFS 信道
+- 新增 `98-5g-non-dfs`：刷机后即使你保留了旧配置，也会把世界域、160 MHz、DFS 信道纠正回来；SSID 与密钥不动
+- **不取消 NSS 卸载**：5G 吞吐保持不变，扫描和开机等待按上游的解法处理
+
 ## 本版为「开 EasyTier 后 WiFi 掉速」所做的改动
 
 - **MTU 默认 1380 → 1400**：原来 `mtu` 选项为空时用的是 core 内置的 1380，隧道里每个字节多约 7% 的包数，且在会丢 ICMP 的路径上是典型的黑洞症状
