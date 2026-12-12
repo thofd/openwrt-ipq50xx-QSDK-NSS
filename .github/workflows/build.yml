@@ -111,6 +111,8 @@ jobs:
           echo "  出厂无线配置无 mesh 接口"
 
       - name: 添加 SONiC fullcone NAT
+        env:
+          FULLCONE_REPO: https://github.com/mufeng05/openwrt-sonic-fullcone
         run: |
           set -euo pipefail
           git clone --depth 1 "$FULLCONE_REPO" fullcone
@@ -128,6 +130,8 @@ jobs:
           [ "$(git ls-remote "$FULLCONE_REPO" HEAD | cut -f1)" = "$FULLCONE_SHA" ] ||
               { echo "::error::fullcone master moved during this step, re-run it"; exit 1; }
       - name: 添加 Argon 主题
+        env:
+          ARGON_REPO: https://github.com/jerrykuku/luci-theme-argon.git
         run: |
           set -eu
           git clone --depth 1 "$ARGON_REPO" openwrt/package/luci-theme-argon
@@ -152,6 +156,8 @@ jobs:
           echo 'CONFIG_PACKAGE_luci-theme-argon=y' >> .config
           make defconfig
       - name: 添加 EasyTier
+        env:
+          EASYTIER_REPO: https://github.com/EasyTier/luci-app-easytier.git
         run: |
           # 顺带把 core 解包（UPX 打包态启动即占 18.8MB 匿名内存，解包只多 1.69MB 闪存）。
           set -eu
