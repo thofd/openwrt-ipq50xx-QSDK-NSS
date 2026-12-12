@@ -1,21 +1,16 @@
-name: Build RC3000 v1 firmware
+name: 编译 RC3000 v1 固件
 
-# One board, one image, one release.  h3c_magic-rc3000-v1 (silkscreen HW-B) is
-# the only target here; the PZ-L8, the nx30 and the other two RC3000 revisions
-# are not built, and nothing in this file serves them any more.
-#
-# A build is published explicitly: promoting a reviewed branch to main must not
-# silently start a 45-minute run, so there is no push trigger, and the release
-# is created by the run itself.
+# 只编 h3c_magic-rc3000-v1（丝印 HW-B）这一块板子。
+# 没有 push 触发：合入 main 不会偷偷跑一次 45 分钟；发布由手动 dispatch 发起。
 on:
   workflow_dispatch:
     inputs:
       openwrt_ref:
-        description: 'OpenWrt tag or commit to build against'
+        description: 'OpenWrt 标签或 commit'
         required: false
         default: 'v25.12.6'
       make_release:
-        description: 'Publish a GitHub release with the images'
+        description: '发布 Release'
         type: boolean
         required: false
         default: true
@@ -23,10 +18,7 @@ on:
 env:
   OPENWRT_REF: ${{ github.event.inputs.openwrt_ref || 'v25.12.6' }}
   TZ: Asia/Shanghai
-  # ccache keeps the object files a run already produced.  The cross compiler
-  # is rebuilt every run, so its mtime never matches: hash it instead, and let
-  # the build systems' touch-without-change patterns through, or the toolchain
-  # pass invalidates most of the cache it just filled.
+  # 交叉编译器每次都是新编的，mtime 必然不同，所以按内容哈希。
   CCACHE_MAXSIZE: 4G
   CCACHE_COMPILERCHECK: content
   CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_stat_matches
@@ -37,23 +29,22 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout this project
+      - name: 检出本项目
         uses: actions/checkout@v4
         with:
           path: pzl8-nss
-      - name: Stamp the build
+      - name: 生成构建时间戳
         run: |
           set -eu
           echo "DATE=$(date '+%Y%m%d_%H%M%S')" >> "$GITHUB_ENV"
 
-      - name: Free up disk space
+      - name: 清理磁盘空间
         run: |
-          # An OpenWrt build needs well over the ~14 GB a stock runner leaves free.
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
                       /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY"
           sudo docker image prune -af || true
           df -h /
-      - name: Install build dependencies
+      - name: 安装编译依赖
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -62,118 +53,85 @@ jobs:
             unzip zlib1g-dev file wget zstd libelf-dev ccache \
             u-boot-tools device-tree-compiler
           sudo timedatectl set-timezone "$TZ" || true
-          # CONFIG_CCACHE prepends it to every compiler, so a missing binary
-          # would fail the first compile instead of the check that should.
           ccache --version | head -1
-      - name: Checkout OpenWrt
+      - name: 检出 OpenWrt
         uses: actions/checkout@v4
         with:
           repository: openwrt/openwrt
           ref: ${{ env.OPENWRT_REF }}
           path: openwrt
           fetch-depth: 0
-      - name: Prepare the tree
+      - name: 准备源码树
         run: |
           set -euo pipefail
-          # h3c_magic is the RC3000 seed: the same package set as the PZ-L8 one, minus
-          # htop/iperf3/curl and the libraries they drag in, plus this board's data.
-          # Naming the device makes setup.sh re-seed, so the device symbol ends up as v1
-          # rather than the v2 the seed file carries.
+          # 用 h3c_magic 种子（= pz-l8 种子去掉 htop/iperf3/curl 及 4 个库），并指定设备；
+          # setup.sh 会重新播种，把设备符号换成 v1。
           CONFIG=h3c_magic DEVICE=h3c_magic-rc3000-v1 \
               pzl8-nss/scripts/setup.sh "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
 
-          # No USB port on this board and nothing here mounts ext4; the overlay is
-          # UBI/ubifs.  Both packages arrive from the qualcommax target's
-          # DEFAULT_PACKAGES.  Measured on this tree, a "-pkg" token in
-          # DEVICE_PACKAGES does NOT remove a DEFAULT_PACKAGES entry - the edit lands
-          # in the Makefile and the packages still ship - so this buys nothing today.
-          # Kept because it is the supported spelling if that ever changes, and
-          # because deleting it would lose the reason those packages are unwanted.
+          # 本机没有 USB 口，overlay 是 UBI/ubifs，不需要 ext4。
+          # 注意：实测 DEVICE_PACKAGES 里的 -pkg 摘不掉 DEFAULT_PACKAGES，这条今天不省空间，
+          # 留作记录（万一上游改了行为）。
           IMG=target/linux/qualcommax/image/ipq50xx.mk
           H3C='ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls'
           n=$(grep -c "$H3C" "$IMG" || true)
           [ "$n" -ge 1 ] ||
-              { echo "::error::$IMG has no ${H3C} line to edit"; exit 1; }
+              { echo "::error::$IMG 里没有可改的 H3C 包行"; exit 1; }
           sed -i "s#$H3C#& -kmod-usb3 -kmod-usb-xhci-hcd -kmod-usb-dwc3 -kmod-usb-dwc3-qcom -kmod-fs-ext4 -e2fsprogs#" "$IMG"
           m=$(grep -c -- '-kmod-fs-ext4' "$IMG" || true)
           [ "$m" -eq "$n" ] ||
-              { echo "::error::the USB/ext4 drop landed $m times, expected $n"; exit 1; }
+              { echo "::error::USB/ext4 改动落点 $m 处，预期 $n 处"; exit 1; }
           grep -n -- '-kmod-fs-ext4' "$IMG"
 
-          # setup.sh already ran one defconfig, and that pass cached the device metadata
-          # it parsed out of these image Makefiles into tmp/ (.targetinfo,
-          # .config-target.in).  The edit above is only visible to the next parse, so the
-          # -pkg tokens would never reach the package list.  Drop the cache.
+          # setup.sh 已跑过一次 defconfig，设备定义被它缓存进 tmp/，上面的改动要被重新解析才生效。
           rm -rf tmp
 
           {
-            # 256 KiB, not 1024: the kernel caches three blocks, so 1024 costs ~2.25 MB
-            # more RAM on a 173 MB box to save 0.36 MB of flash.  Pinned explicitly so
-            # defconfig cannot drift.
+            # 256K 块：1024K 省 0.36MB 闪存却多吃约 2.25MB 内存，这台只有 173MB。
             echo 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256'
-            # ccache only gets a visible prompt under DEVEL; without it kconfig drops the
-            # value silently and the build runs uncached.
+            # ccache 的选项在 DEVEL 下才可见，否则 kconfig 静默丢弃。
             echo 'CONFIG_DEVEL=y'
             echo 'CONFIG_CCACHE=y'
-            echo 'CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_h3c_magic-rc3000-v1=y'
           } >> .config
           make defconfig
+
           for sym in CONFIG_CCACHE=y CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256 \
-                     CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_h3c_magic-rc3000-v1=y; do
-            grep -qx "$sym" .config ||
-                { echo "::error::$sym did not survive defconfig"; grep -E 'CCACHE|SQUASHFS_BLOCK|TARGET_DEVICE' .config; exit 1; }
-            echo "  ok   $sym"
+                     'CONFIG_TARGET_PROFILE="DEVICE_h3c_magic-rc3000-v1"'; do
+            grep -qxF "$sym" .config ||
+                { echo "::error::$sym 未生效"; grep -E 'CCACHE|SQUASHFS_BLOCK|TARGET_PROFILE' .config; exit 1; }
+            echo "  生效 $sym"
           done
 
-          # A disabled 802.11s vif still occupies a row in LuCI and is still offered to
-          # the radio at bring-up, so the shipped wireless config has none.
+          # 出厂无线配置里不能有 mesh 接口（禁用的也算，它会在 LuCI 里占一行）。
           if grep -q "config wifi-iface 'mesh0'" files/etc/config/wireless; then
-            echo "::error::mesh0 is back in the shipped wireless config - it shows up in LuCI"
+            echo "::error::出厂无线配置里又出现 mesh0"
             exit 1
           fi
-          echo "  ok   no mesh vif in the shipped wireless config"
+          echo "  出厂无线配置无 mesh 接口"
 
-      - name: Add SONiC fullcone NAT
+      - name: 添加 SONiC fullcone NAT
         run: |
           set -euo pipefail
           git clone --depth 1 "$FULLCONE_REPO" fullcone
 
-          # Tracking master, so record what that actually was for this image.
           FULLCONE_SHA=$(git -C fullcone rev-parse HEAD)
           git -C fullcone --no-pager log -1 --format='fullcone %h  %ci  %s'
           echo "FULLCONE_COMMIT=$(git -C fullcone rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
-          # Needs the feeds installed, which setup.sh has done.
           ( cd openwrt && bash "$GITHUB_WORKSPACE/fullcone/add_sonic_fullcone.sh" ) |
               tee "$RUNNER_TEMP/fullcone.log"
 
-          # The script skips whatever it cannot place and still exits 0.  An
-          # image that says fullcone and has none is worse than a failed build.
           grep -q '=== Done: [0-9]* applied, 0 skipped ===' "$RUNNER_TEMP/fullcone.log" ||
               { echo "::error::add_sonic_fullcone.sh skipped something"; exit 1; }
 
-          # It clones master again by itself, seconds after the clone above.  If
-          # master moved in between, the commit recorded above is not the one
-          # that was applied.
           [ "$(git ls-remote "$FULLCONE_REPO" HEAD | cut -f1)" = "$FULLCONE_SHA" ] ||
               { echo "::error::fullcone master moved during this step, re-run it"; exit 1; }
-      - name: Add the Argon theme
+      - name: 添加 Argon 主题
         run: |
           set -eu
           git clone --depth 1 "$ARGON_REPO" openwrt/package/luci-theme-argon
 
-          # Argon is a theme, and the only thing it needs beyond LuCI is wget:
-          # its wallpaper picker fetches JPEGs from an online API, so its
-          # Makefile asks for +wget-ssl.  That one dependency drags in the whole
-          # OpenSSL stack - libcrypto.so.3 is 3.9 MB on disk, and the three
-          # files together cost 1.56 MB of squashfs once compressed - while
-          # curl, uclient-fetch, wpad and apk all already run on mbedTLS.  Swap
-          # it for the no-TLS variant: the theme and every LuCI page keep
-          # working, and only the online wallpaper list stops loading.
-          # Guarded, because a package name that does not resolve makes kconfig
-          # silently drop the theme (unmet dependency) rather than fail, and a
-          # missing theme looks exactly like a successful build.
           WGET_MK=$(ls openwrt/feeds/packages/net/wget/Makefile 2>/dev/null || true)
           if [ -n "$WGET_MK" ] && grep -q '^define Package/wget-nossl' "$WGET_MK"; then
             sed -i 's/+wget-ssl/+wget-nossl/' openwrt/package/luci-theme-argon/Makefile
@@ -184,7 +142,6 @@ jobs:
             echo "::warning::no wget-nossl in this tree, keeping wget-ssl (+1.56 MB)"
           fi
 
-          # Tracking master, so record what that actually was for this image.
           ARGON_COMMIT=$(git -C openwrt/package/luci-theme-argon \
                              rev-parse --short HEAD)
           git -C openwrt/package/luci-theme-argon --no-pager log -1 \
@@ -194,12 +151,12 @@ jobs:
           cd openwrt
           echo 'CONFIG_PACKAGE_luci-theme-argon=y' >> .config
           make defconfig
-      - name: Add EasyTier
+      - name: 添加 EasyTier
         run: |
+          # 顺带把 core 解包（UPX 打包态启动即占 18.8MB 匿名内存，解包只多 1.69MB 闪存）。
           set -eu
           git clone --depth 1 "$EASYTIER_REPO" openwrt/package/luci-app-easytier
 
-          # Tracking main, so record what that actually was for this image.
           EASYTIER_COMMIT=$(git -C openwrt/package/luci-app-easytier \
                                 rev-parse --short HEAD)
           git -C openwrt/package/luci-app-easytier --no-pager log -1 \
@@ -208,11 +165,6 @@ jobs:
 
           cd openwrt
 
-          # The version comes from the feed's own version.mk, and it has to name
-          # a release whose assets already exist: Build/Prepare fetches
-          # easytier-linux-<arch>-v<version>.zip at compile time, so pointing at
-          # a tag without a release turns into a 404 forty minutes into the run.
-          # Print it and fail here instead, where the message is readable.
           EASYTIER_VER=$(sed -n 's/^EASYTIER_VERSION=//p' \
                              package/luci-app-easytier/version.mk)
           echo "easytier version: ${EASYTIER_VER:-<unset>}"
@@ -224,9 +176,6 @@ jobs:
               { echo "::error::v${EASYTIER_VER} has no easytier-linux-aarch64 asset"; exit 1; }
           echo "EASYTIER_VER=$EASYTIER_VER" >> "$GITHUB_ENV"
 
-          # Build/Prepare downloads that zip with a bare wget.  The runner can
-          # reach github.com (it just cloned from it), but a single dropped
-          # connection should cost a retry, not the whole night.
           if ! grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile; then
             sed -i 's#wget https://github.com/EasyTier/EasyTier#wget --tries=3 --timeout=120 https://github.com/EasyTier/EasyTier#' \
                 package/luci-app-easytier/easytier/Makefile
@@ -234,21 +183,6 @@ jobs:
           grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile ||
               { echo "::error::easytier/Makefile no longer has the wget line to harden"; exit 1; }
 
-          # --- unpack easytier-core ---------------------------------------
-          # The upstream release zip ships both binaries UPX-packed.  For the
-          # cli that is a good deal (it only runs when LuCI asks, then exits),
-          # but for the daemon it is not: 4.92 MB of file becomes 18.80 MB of
-          # ANONYMOUS memory the moment procd starts it, and anonymous pages
-          # cannot be reclaimed no matter how tight memory gets.  An unpacked
-          # core is 19.72 MB on disk but 6.62 MB once squashfs compresses it -
-          # 1.69 MB more flash - and its text is then file-backed, so the
-          # kernel keeps only the pages the daemon is actually touching.
-          # Measured on this board: 18.8 MB of permanent RSS traded for 1.69 MB
-          # of flash, which is the largest single win available on a 173 MB box.
-          #
-          # Pinned and checksummed: the UPX that packed the binary and the UPX
-          # that unpacks it have to agree on the format, and "upx: unknown
-          # format" 40 minutes into a build is not a useful failure.
           UPX_VER=4.2.4
           UPX_SHA=75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193
           curl -fsSL --connect-timeout 10 --max-time 120 -o "$RUNNER_TEMP/upx.txz" \
@@ -258,10 +192,6 @@ jobs:
           echo "$RUNNER_TEMP/upx-${UPX_VER}-amd64_linux" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/upx-${UPX_VER}-amd64_linux/upx" --version | head -2
 
-          # The package copies both binaries verbatim, so the unpack has to be
-          # inserted into its install rule.  python3 writes the literal tab: a
-          # recipe line needs one, and a tab is the character most likely to be
-          # lost somewhere between YAML, shell and sed.
           python3 - <<'PY'
           import sys
           p = 'package/luci-app-easytier/easytier/Makefile'
@@ -278,10 +208,6 @@ jobs:
           grep -q 'upx -d $(1)/usr/bin/easytier-core' package/luci-app-easytier/easytier/Makefile ||
               { echo "::error::the upx -d line did not land in the Makefile"; exit 1; }
 
-          # --- the changes that come out of the Wi-Fi throughput report ---
-          # Four defaults and three init-script fixes.  All of them are
-          # defaults: LuCI still exposes every one of these options and an
-          # explicit value in /etc/config/easytier wins.
           python3 - <<'PY'
           import re
           import sys
@@ -289,33 +215,19 @@ jobs:
           CFG = 'package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier'
           INIT = 'package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier'
 
-
           def read(path):
               with open(path, encoding='utf-8') as fh:
                   return fh.read()
-
 
           def write(path, text):
               with open(path, 'w', encoding='utf-8', newline='\n') as fh:
                   fh.write(text)
 
-
           def must(cond, msg):
               if not cond:
                   sys.exit('::error::' + msg)
 
-
-          # ---- 1. defaults ------------------------------------------------
-          # mtu: the core ships 1380 and this init has no fallback, so an
-          #   unset option means 1380 - 7 % more packets per tunneled byte,
-          #   plus the black-hole symptoms on anything that will not
-          #   fragment.  1400 fits inside PPPoE's 1492 once the EasyTier
-          #   header is paid for.
-          # multi_thread: 2.7.0 moved the upstream default to true, but the
-          #   init reads the option with a fallback of 0 and then passes
-          #   "--multi-thread false", so an image with no explicit value runs
-          #   the tunnel on one core out of two.
-          # multi_thread_count: one worker per core, not more.
+          # 默认值：mtu 1400（1380 会让每个隧道字节多 7% 包数）；显式开多线程（上游默认开，但启动脚本空值时会传 false）；worker 按核数给 2 个。
           s = read(CFG)
           must('config easytier' in s, CFG + ' has no config easytier section')
           for key, val in (('mtu', '1400'), ('multi_thread', '1'),
@@ -330,7 +242,7 @@ jobs:
               print('  add   %s=%s' % (key, val))
           write(CFG, s)
 
-          # ---- 2. init ----------------------------------------------------
+          # 启动脚本的四处修复。
           s = read(INIT)
           must('start_service() {' in s, 'start_service() is gone from ' + INIT)
           must('nss-boot-pending' not in s, 'the NSS wait is already in ' + INIT)
@@ -357,16 +269,13 @@ jobs:
           )
           s = s.replace(anchor, wait, 1)
 
-          # The mtu fallback: an empty option is the normal case on a fresh
-          # install, and the empty value is what made 1380 the real default.
+          # mtu 兜底：空值补 1400，否则实际用的是 core 内置的 1380。
           line = 'mtu="$(uci -q get easytier.@easytier[0].mtu)"'
           must(line in s, 'the mtu read is gone from ' + INIT)
           must('mtu=1400' not in s, 'the mtu fallback is already in ' + INIT)
           s = s.replace(line, line + '\n\t\t[ -z "$mtu" ] && mtu=1400', 1)
 
-          # The reload used to fire 5 s in regardless; now it waits for the
-          # same flag, so it cannot land inside the window even when the
-          # service is started outside boot.
+          # 原来的 5 秒定时重载，改成等 NSS 自检标记消失再动网络。
           old = '\n\t\t\tsleep 5\n'
           must(old in s, 'the delayed network reload is gone from ' + INIT)
           new = ('\n\t\t\t# 等 nss-offload 的自检窗口结束再重载，理由同 start_service 开头\n'
@@ -377,9 +286,7 @@ jobs:
                  '\t\t\tdone\n')
           s = s.replace(old, new, 1)
 
-          # Idempotent interface: deleting and re-creating it on every boot
-          # leaves uci changes behind, and the full network reload that
-          # follows is the one that used to collide with the NSS check.
+          # 接口已存在且指向同一 tun/IP 就不重建，避免开机产生 uci changes。
           needle = 'uci -q delete network.EasyTier'
           must(needle in s, 'the network.EasyTier delete is gone from ' + INIT)
           i = s.index(needle)
@@ -397,13 +304,7 @@ jobs:
           )
           s = s[:start] + block + s[end:]
 
-          # A full network reload rebuilds br-lan, and the wireless vifs are
-          # re-evaluated with it.  On this board that is exactly where the
-          # 5 GHz BSS goes away and comes back, which reads as "5 GHz takes
-          # forever to appear" - on top of the ~25 s ath11k hands the data
-          # path to NSS anyway.  The only change here is one new interface,
-          # so bring just that one up and leave br-lan alone; the reload
-          # stays as a fallback for when ifup cannot do it.
+          # 只 ifup 新接口，不整份 reload：整份 reload 会重建 br-lan，5G 的 BSS 会消失再回来。
           old = '[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1'
           must(old in s, 'the network reload is gone from ' + INIT)
           new = ('[ -n "$(uci changes network)" ] && uci commit network && '
@@ -423,10 +324,6 @@ jobs:
           grep -n "option mtu\|option multi_thread" \
               package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier
 
-          # kmod-tun is =y, not =m: the image must boot with /dev/net/tun
-          # already there, because EasyTier opens it before anything could
-          # modprobe on its behalf.  luci-compat is what lets a Lua LuCI app run
-          # under 25.12's JS LuCI; luci-app-easytier depends on it either way.
           {
             echo 'CONFIG_PACKAGE_kmod-tun=y'
             echo 'CONFIG_PACKAGE_easytier=y'
@@ -436,9 +333,6 @@ jobs:
           } >> .config
           make defconfig
 
-          # Kconfig drops an unknown symbol without a word, and a package whose
-          # dependency is unmet is silently deselected.  Both look like a green
-          # build and an image without EasyTier, so check the result.
           for sym in CONFIG_PACKAGE_kmod-tun CONFIG_PACKAGE_easytier \
                      CONFIG_PACKAGE_luci-app-easytier CONFIG_PACKAGE_luci-compat; do
             grep -q "^${sym}=y" .config ||
@@ -448,13 +342,11 @@ jobs:
           grep -qx '# CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is not set' .config ||
               { echo "::error::easytier-web came back on - image size grew"; exit 1; }
           echo "  ok   easytier-web excluded"
-      - name: Verify the expected packages are selected
+      - name: 校验必需配置项
         run: |
           cd openwrt
           missing=0
-          # The NSS stack and the radio offload.  These are not packages with prompts you
-          # would notice missing: without WIFIOFFLOAD ath11k.ko fails to link, and with
-          # the wrong firmware choice the wifili ABI is silently off.
+          # NSS 栈与射频卸载：缺了不会报错，只会编出没有 wifili 的驱动。
           for sym in \
             CONFIG_PACKAGE_kmod-qca-nss-drv \
             CONFIG_PACKAGE_kmod-qca-nss-drv-qdisc \
@@ -469,30 +361,25 @@ jobs:
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
             CONFIG_PACKAGE_luci-theme-argon
           do
-            grep -q "^${sym}=y" .config || { echo "  MISS $sym"; missing=1; }
+            grep -q "^${sym}=y" .config || { echo "  缺 $sym"; missing=1; }
           done
-          # These are kernel symbols: they live in the subtarget's config-default and
-          # never reach the top-level .config, so read them from there.
-          for sym in CONFIG_NET_DSA_QCA8K CONFIG_NET_DSA_REALTEK_MDIO \
-                     CONFIG_NET_DSA_REALTEK_RTL8365MB; do
+          # 这些是内核符号，只在 subtarget 的 config-default 里。
+          for sym in CONFIG_NET_DSA_QCA8K CONFIG_NET_DSA_REALTEK \
+                     CONFIG_NET_DSA_REALTEK_MDIO CONFIG_NET_DSA_REALTEK_RTL8365MB; do
             grep -q "^${sym}=y" target/linux/qualcommax/ipq50xx/config-default ||
-                { echo "  MISS $sym in config-default"; missing=1; }
+                { echo "  config-default 缺 $sym"; missing=1; }
           done
-          # One BDF, and it has to reach the image through this board's DEVICE_PACKAGES.
+          # 本机 BDF 必须从设备包进镜像。
           grep -q 'ipq-wifi-h3c_magic-rc3000-v1' target/linux/qualcommax/image/ipq50xx.mk ||
-              { echo "  MISS ipq-wifi-h3c_magic-rc3000-v1 in ipq50xx.mk"; missing=1; }
-          [ "$missing" = 0 ] || { echo "::error::the generated config is missing required symbols"; exit 1; }
-          echo "  ok   every required symbol is present"
+              { echo "  ipq50xx.mk 缺 ipq-wifi-h3c_magic-rc3000-v1"; missing=1; }
+          [ "$missing" = 0 ] || { echo "::error::必需配置项不全"; exit 1; }
+          echo "  必需配置项齐全"
 
-      - name: Pre-seed sources whose upstream is down
+      - name: 预置上游失效的源码包
         run: |
           set -u
           cd openwrt
           mkdir -p dl
-          # Version, extension and hash come from the Makefile in the tree, not
-          # from this file: a dispatch against another ref then pre-seeds the
-          # file that ref wants, and the hash checked here is the one the build
-          # itself will check.
           stage() {
             local mk=$1 project=$2 ver hash ext file url
             ver=$(sed -n 's/^PKG_VERSION:=//p' "$mk")
@@ -523,7 +410,7 @@ jobs:
           stage toolchain/musl/common.mk musl || true
           stage package/utils/busybox/Makefile busybox || true
           echo "  dl/: $(ls dl | wc -l) files, $(du -sh dl | cut -f1)"
-      - name: Restore the compiler cache
+      - name: 恢复编译缓存
         id: ccache
         uses: actions/cache/restore@v4
         with:
@@ -532,7 +419,7 @@ jobs:
           restore-keys: |
             ccache-${{ env.OPENWRT_REF }}-
 
-      - name: Download sources
+      - name: 下载源码
         run: |
           cd openwrt
           mkdir -p dl
@@ -541,7 +428,6 @@ jobs:
           timeout -k 30 10m make download -j8 V=s 2>&1 | tee "$RUNNER_TEMP/download.log"
           dl_rc=${PIPESTATUS[0]}
           set -e
-          # 124 is the cap above; anything else is download.pl giving up
           if [ "$dl_rc" -ne 0 ]; then
             echo "::warning::make download exited $dl_rc (124 = the 10 min cap); the build refetches what is missing"
           fi
@@ -569,22 +455,10 @@ jobs:
             echo "name attached. This step being green does not mean the"
             echo "sources are complete."
           } >> "$GITHUB_STEP_SUMMARY"
-          # a zero-length download is a silent poison pill later in the build
           find dl -size -1024c -type f -print -delete || true
-      - name: Build
+      - name: 编译
         run: |
           cd openwrt
-          # The parallel pass is what fails first, and it is silent: without V=s
-          # it only prints the " make[3] -C ... compile" dispatch list, so the
-          # compiler error never reaches the log. The old fallback was
-          # `make -j1 V=s`, which re-walked the whole tree serially (30 min+)
-          # before reaching the failing package -- and cancelling the run in
-          # the meantime threw the only useful output away.
-          # Keep the full output in build.log (uploaded as an artifact) and
-          # reopen just the package the log names, with V=s.  The rebuild is
-          # appended to build.log too: without that, the artifact is 10 KB of
-          # " make[3] -C ... compile" lines and the only real error lives in
-          # the job console, which is exactly what #38 shipped.
           set +e
           make -j$(nproc) 2>&1 | tee build.log \
             | grep -E --line-buffered 'ERROR: package|error: |^ make\[3\] -C .* compile$'
@@ -601,15 +475,15 @@ jobs:
             echo "::error::build failed; the compiler error is above, full log in build.log"
             exit 1
           fi
-      - name: Report the compiler cache stats
+      - name: 输出编译缓存统计
         run: |
           CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s
-      - name: Save the compiler cache
+      - name: 保存编译缓存
         uses: actions/cache/save@v4
         with:
           path: openwrt/.ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
-      - name: Collect build metadata
+      - name: 收集构建信息
         run: |
           cd openwrt
           {
@@ -624,14 +498,10 @@ jobs:
             echo "date=$(date -u '+%Y-%m-%d %H:%M UTC')"
           } | tee "$GITHUB_WORKSPACE/build-info.txt"
           echo "FIRMWARE=$GITHUB_WORKSPACE/openwrt/bin/targets/qualcommax/ipq50xx" >> "$GITHUB_ENV"
-      - name: List what was produced
+      - name: 列出产物并核对包
         run: |
           ls -lh "$FIRMWARE"
           cat "$FIRMWARE"/*.manifest | head -40
-          # A sysupgrade image is a tarball: kernel plus a squashfs root.  Read
-          # the block size out of the squashfs superblock (offset 12) instead of
-          # trusting the config, and print the split, which is the only way to
-          # see where the bytes actually went.
           python3 - <<'PY'
           import glob, os, struct, tarfile
           comps = {1: 'gzip', 2: 'lzma', 3: 'lzo', 4: 'xz', 5: 'lz4', 6: 'zstd'}
@@ -653,15 +523,6 @@ jobs:
                   print('   not a tarball: %s' % exc)
           PY
 
-          # The whole point of the drops above is what is NOT in the image, and
-          # "the dependency disappeared" is a claim about kconfig, not about the
-          # rootfs.  Report every package first and fail afterwards: the first
-          # version of this check exited on the first hit, which hid everything
-          # behind it.  Only the ones whose mechanism is proven are fatal -
-          # openssl (seed-driven, it worked) and the three tools (cancelled
-          # explicitly).  The kmod tokens are reported but not fatal yet: whether
-          # "-pkg" reaches a DEFAULT_PACKAGES entry in this tree is exactly what
-          # this run is here to find out.
           fatal=""
           for p in libopenssl3 wget-ssl htop iperf3 curl; do
             if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
@@ -680,8 +541,6 @@ jobs:
                 || echo "  gone     ${p}"
           done
 
-          # The unpack is only real if the staged binary grew: 4.92 MB packed,
-          # 19.72 MB unpacked.  Anything in that neighbourhood means upx ran.
           core=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-core' 2>/dev/null | head -1)
           if [ -n "$core" ]; then
             sz=$(stat -c %s "$core")
@@ -692,28 +551,18 @@ jobs:
             echo "easytier-core not found under build_dir - pack state unverified"
           fi
 
-          # What the image is supposed to carry is core + LuCI, and nothing
-          # else: easytier-web is a second server binary with its own web UI,
-          # and CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is what decides it.  The
-          # kconfig check above proves the symbol is off; this proves the file
-          # is not in the rootfs, which is the thing that actually ships.
           if find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-web*' 2>/dev/null | grep -q .; then
             echo "::error::easytier-web is in the image - it must not be"
             exit 1
           fi
           echo "easytier: core + cli in, web console out"
-      - name: Verify the switch drivers were compiled
+      - name: 校验交换机驱动已编译
         run: |
           set -uo pipefail
-          # The kernel is unpacked at build_dir/target-<arch>/linux-<target>/linux-<ver>/,
-          # so the object sits two directory levels below the target dir.  Locate
-          # the directory once, then look for the objects inside it; a plain
-          # target-*/linux-*/<path> glob stops one level too early.
           kd=$(ls -d "$GITHUB_WORKSPACE"/openwrt/build_dir/target-*/linux-qualcommax_ipq50xx/linux-* 2>/dev/null | head -1)
           echo "kernel build dir: ${kd:-<not found>}"
           find_obj() {
             [ -f "$kd/$1" ] && { echo "$kd/$1"; return 0; }
-            # Layout surprise: fall back to a shallow search and say what won.
             find "$GITHUB_WORKSPACE/openwrt/build_dir" -maxdepth 10 -type f \
                  -name "$(basename "$1")" -path "*$(dirname "$1")*" 2>/dev/null | head -1
           }
@@ -726,10 +575,6 @@ jobs:
               exit 1
             fi
           done
-          # The SGMII patch adds this warning string to the driver.  If it is
-          # absent the kernel patch never applied, and the RC3000 v3 will probe
-          # fail with -EINVAL on its SGMII CPU port ("empty supported_interfaces")
-          # long after the build has gone green.
           f=$(find_obj drivers/net/dsa/realtek/rtl8365mb.o)
           if [ -n "$f" ] && grep -aq "unsupported SerDes tuning variant" "$f"; then
             echo "  ok   rtl8365mb.o carries the SerDes/SGMII support"
@@ -743,12 +588,6 @@ jobs:
           else
             echo "  System.map not found under ${kd:-<none>}, symbol counts skipped"
           fi
-          # qca-nss-qdisc.ko is what SQM talks to and what /etc/init.d/nss-ecm
-          # insmods on every boot.  Two independent things have to be true: the
-          # package must be selected (kmod-qca-nss-drv-qdisc, checked in .config
-          # earlier) and CONFIG_NET_CLS_ACT must be on (0004 patch), otherwise
-          # modpost reports undefined tcf_block_get/tcf_classify and the image
-          # ships without the module while every other check stays green.
           f=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -maxdepth 12 -type f \
                  -name qca-nss-qdisc.ko 2>/dev/null | head -1)
           if [ -n "$f" ]; then
@@ -765,7 +604,7 @@ jobs:
               exit 1
             fi
           done
-      - name: Verify the ssdk netdev-change patch applied
+      - name: 校验 ssdk 补丁已生效
         run: |
           set -uo pipefail
           c=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -type f \
@@ -787,26 +626,21 @@ jobs:
             exit 1
           fi
           echo "  ok   400-adpt-mp-ignore-foreign-netdev-change applied"
-          # The new string is inside a runtime log-level check, so it survives
-          # into the object file even though DEBUG (3) > default level (2).
           if [ -n "$ko" ] && ! grep -aq "outside SSDK" "$ko"; then
             echo "::warning::qca-ssdk.ko has no 'outside SSDK' string, check the build"
           fi
-      - name: Rename the image to its hardware revision
+      - name: 按硬件版本重命名镜像
         run: |
           set -eu
           cd "$FIRMWARE"
           shopt -s nullglob
-          # The image Makefile names this board -rc3000-v1; the revision it actually is
-          # only shows on the silkscreen (HW-B), so the file name says both.
+          # 镜像名改成"型号 + 丝印版本"，HW-B 就是 v1。
           for f in *h3c_magic-rc3000-v1*; do
             n=$(printf '%s\n' "$f" | sed 's/-rc3000-v1/-rc3000v1-HW-B/')
             [ "$n" = "$f" ] || { echo "  $f -> $n"; mv -f "$f" "$n"; }
           done
-          # nullglob is on: an unmatched glob expands to nothing, so this stays a real
-          # check instead of listing the directory and passing.
           for f in *h3c_magic-rc3000-v1*; do
-            echo "::error::old revision name survived the rename: $f"
+            echo "::error::改名后仍有旧名文件：$f"
             exit 1
           done
           found=
@@ -814,10 +648,10 @@ jobs:
             found=$f
             break
           done
-          [ -n "$found" ] || { echo "::error::no sysupgrade image for rc3000v1-HW-B"; exit 1; }
+          [ -n "$found" ] || { echo "::error::没有 rc3000v1-HW-B 的 sysupgrade 镜像"; exit 1; }
           printf '  %s\n' *h3c_magic-rc3000*
 
-      - name: Rewrite the checksum file
+      - name: 重写校验文件
         run: |
           set -eu
           cd "$FIRMWARE"
@@ -826,23 +660,13 @@ jobs:
           sha256sum -b "${files[@]}" > sha256sums
           cat sha256sums
 
-      - name: Write the release notes
+      - name: 生成发布说明
         run: |
           cd "$GITHUB_WORKSPACE"
-          # The .manifest is staged for the apk repo but is deliberately not
-          # shipped as a release/artifact asset.  Drop its checksum line in
-          # place so both the published sha256sums and `sha256sum -c` stay
-          # consistent with the files that are actually uploaded.
           if grep -q '\.manifest$' "$FIRMWARE/sha256sums"; then
             grep -v '\.manifest$' "$FIRMWARE/sha256sums" > "$FIRMWARE/sha256sums.clean"
             mv "$FIRMWARE/sha256sums.clean" "$FIRMWARE/sha256sums"
           fi
-          # 这一段只写 RC3000 v1 这一块板子上的事。给刷机的人看的东西里，PZ-L8 的
-          # U-Boot 恢复页、其他 revision 的机型对照、profile 号与丝印错位的来龙去脉，
-          # 都与这块板子无关，写进去只是噪音。
-          #
-          # 正文用引用式 heredoc（定界符带引号），这样正文里的反引号和 $ 不会被 shell
-          # 当成命令或变量；只有版本号一处需要展开，单独用 echo 拼进去。
           {
           echo 'OpenWrt `'"$OPENWRT_REF"'` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬件加速'
           echo
@@ -914,7 +738,7 @@ jobs:
           echo '```'
           } > release-notes.md
           cat release-notes.md
-      - name: Upload images
+      - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: nss-images_${{ env.DATE }}
@@ -924,7 +748,7 @@ jobs:
             ${{ env.FIRMWARE }}/sha256sums
             build-info.txt
           if-no-files-found: error
-      - name: Publish release
+      - name: 发布 Release
         if: github.event.inputs.make_release != 'false'
         uses: softprops/action-gh-release@v3.0.3
         with:
@@ -937,7 +761,7 @@ jobs:
             ${{ env.FIRMWARE }}/*-squashfs-factory.ubi
             ${{ env.FIRMWARE }}/sha256sums
           fail_on_unmatched_files: false
-      - name: Upload build log on failure
+      - name: 失败时上传日志
         if: failure()
         uses: actions/upload-artifact@v4
         with:
