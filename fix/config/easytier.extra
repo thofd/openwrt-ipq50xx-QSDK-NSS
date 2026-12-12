@@ -1,0 +1,7 @@
+# kmod-tun 必须是 =y：镜像开机就得有 /dev/net/tun，不能靠后装。
+CONFIG_PACKAGE_kmod-tun=y
+CONFIG_PACKAGE_easytier=y
+CONFIG_PACKAGE_luci-app-easytier=y
+CONFIG_PACKAGE_luci-compat=y
+# Web 控制台是另一份十几 MB 的二进制，固件不带。
+# CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is not set

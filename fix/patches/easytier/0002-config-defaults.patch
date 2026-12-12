@@ -1,0 +1,11 @@
+--- a/package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier
++++ b/package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier
+@@ -7,3 +7,8 @@
+ 	option interface_netmask '255.0.0.0'
+ 	option web_enabled '0'
+ 	option webbin '/usr/bin/easytier-web'
++	option mtu '1400'
++	option multi_thread '1'
++	option multi_thread_count '2'
++	option smoltcp '0'
++	option log 'off'

@@ -64,52 +64,23 @@ jobs:
       - name: 准备源码树
         run: |
           set -euo pipefail
-          # 用 h3c_magic 种子（= pz-l8 种子去掉 htop/iperf3/curl 及 4 个库），并指定设备；
-          # setup.sh 会重新播种，把设备符号换成 v1。
+          # 种子 = pz-l8 去掉 htop/iperf3/curl 及 4 个库；DEVICE 让 setup.sh 把设备符号换成 v1。
           CONFIG=h3c_magic DEVICE=h3c_magic-rc3000-v1 \
               pzl8-nss/scripts/setup.sh "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
 
-          # 本机没有 USB 口，overlay 是 UBI/ubifs，不需要 ext4。
-          # 注意：实测 DEVICE_PACKAGES 里的 -pkg 摘不掉 DEFAULT_PACKAGES，这条今天不省空间，
-          # 留作记录（万一上游改了行为）。
-          IMG=target/linux/qualcommax/image/ipq50xx.mk
-          H3C='ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls'
-          n=$(grep -c "$H3C" "$IMG" || true)
-          [ "$n" -ge 1 ] ||
-              { echo "::error::$IMG 里没有可改的 H3C 包行"; exit 1; }
-          sed -i "s#$H3C#& -kmod-usb3 -kmod-usb-xhci-hcd -kmod-usb-dwc3 -kmod-usb-dwc3-qcom -kmod-fs-ext4 -e2fsprogs#" "$IMG"
-          m=$(grep -c -- '-kmod-fs-ext4' "$IMG" || true)
-          [ "$m" -eq "$n" ] ||
-              { echo "::error::USB/ext4 改动落点 $m 处，预期 $n 处"; exit 1; }
-          grep -n -- '-kmod-fs-ext4' "$IMG"
-
-          # setup.sh 已跑过一次 defconfig，设备定义被它缓存进 tmp/，上面的改动要被重新解析才生效。
+          # setup.sh 已跑过一次 defconfig，设备定义被缓存进 tmp/，之后的改动要重新解析才生效。
           rm -rf tmp
 
-          {
-            # 256K 块：1024K 省 0.36MB 闪存却多吃约 2.25MB 内存，这台只有 173MB。
-            echo 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256'
-            # ccache 的选项在 DEVEL 下才可见，否则 kconfig 静默丢弃。
-            echo 'CONFIG_DEVEL=y'
-            echo 'CONFIG_CCACHE=y'
-          } >> .config
-          make defconfig
-
-          for sym in CONFIG_CCACHE=y CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256 \
-                     'CONFIG_TARGET_PROFILE="DEVICE_h3c_magic-rc3000-v1"'; do
-            grep -qxF "$sym" .config ||
-                { echo "::error::$sym 未生效"; grep -E 'CCACHE|SQUASHFS_BLOCK|TARGET_PROFILE' .config; exit 1; }
-            echo "  生效 $sym"
-          done
+          # 追加配置项 -> defconfig -> 逐条核对；选项和期望值都在 fix/config/ 里。
+          bash "$GITHUB_WORKSPACE/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" main
 
           # 出厂无线配置里不能有 mesh 接口（禁用的也算，它会在 LuCI 里占一行）。
-          if grep -q "config wifi-iface 'mesh0'" files/etc/config/wireless; then
+          if grep -q "config wifi-iface 'mesh0'" "$GITHUB_WORKSPACE/files/etc/config/wireless"; then
             echo "::error::出厂无线配置里又出现 mesh0"
             exit 1
           fi
           echo "  出厂无线配置无 mesh 接口"
-
       - name: 添加 SONiC fullcone NAT
         env:
           FULLCONE_REPO: https://github.com/mufeng05/openwrt-sonic-fullcone
@@ -159,195 +130,12 @@ jobs:
         env:
           EASYTIER_REPO: https://github.com/EasyTier/luci-app-easytier.git
         run: |
-          # 顺带把 core 解包（UPX 打包态启动即占 18.8MB 匿名内存，解包只多 1.69MB 闪存）。
-          set -eu
-          git clone --depth 1 "$EASYTIER_REPO" openwrt/package/luci-app-easytier
+          set -euo pipefail
+          # 拉包、验版本与资产、取 UPX、打 fix/patches/easytier/*.patch —— 细节都在 fix/ 里。
+          bash "$GITHUB_WORKSPACE/fix/easytier.sh" "$GITHUB_WORKSPACE/openwrt"
 
-          EASYTIER_COMMIT=$(git -C openwrt/package/luci-app-easytier \
-                                rev-parse --short HEAD)
-          git -C openwrt/package/luci-app-easytier --no-pager log -1 \
-              --format='easytier %h  %ci  %s'
-          echo "EASYTIER_COMMIT=$EASYTIER_COMMIT" >> "$GITHUB_ENV"
-
-          cd openwrt
-
-          EASYTIER_VER=$(sed -n 's/^EASYTIER_VERSION=//p' \
-                             package/luci-app-easytier/version.mk)
-          echo "easytier version: ${EASYTIER_VER:-<unset>}"
-          [ -n "$EASYTIER_VER" ] ||
-              { echo "::error::version.mk carries no EASYTIER_VERSION"; exit 1; }
-          curl -fsSL --connect-timeout 10 --max-time 60 \
-              -o /dev/null -w 'asset check: %{http_code}\n' \
-              "https://github.com/EasyTier/EasyTier/releases/download/v${EASYTIER_VER}/easytier-linux-aarch64-v${EASYTIER_VER}.zip" ||
-              { echo "::error::v${EASYTIER_VER} has no easytier-linux-aarch64 asset"; exit 1; }
-          echo "EASYTIER_VER=$EASYTIER_VER" >> "$GITHUB_ENV"
-
-          if ! grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile; then
-            sed -i 's#wget https://github.com/EasyTier/EasyTier#wget --tries=3 --timeout=120 https://github.com/EasyTier/EasyTier#' \
-                package/luci-app-easytier/easytier/Makefile
-          fi
-          grep -q -- '--tries=3' package/luci-app-easytier/easytier/Makefile ||
-              { echo "::error::easytier/Makefile no longer has the wget line to harden"; exit 1; }
-
-          UPX_VER=4.2.4
-          UPX_SHA=75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193
-          curl -fsSL --connect-timeout 10 --max-time 120 -o "$RUNNER_TEMP/upx.txz" \
-              "https://github.com/upx/upx/releases/download/v${UPX_VER}/upx-${UPX_VER}-amd64_linux.tar.xz"
-          echo "${UPX_SHA}  $RUNNER_TEMP/upx.txz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/upx.txz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/upx-${UPX_VER}-amd64_linux" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/upx-${UPX_VER}-amd64_linux/upx" --version | head -2
-
-          python3 - <<'PY'
-          import sys
-          p = 'package/luci-app-easytier/easytier/Makefile'
-          s = open(p).read()
-          anchor = '\tchmod 0755 $(1)/usr/bin/easytier-core\n'
-          if anchor not in s:
-              sys.exit('anchor not found in ' + p)
-          if 'upx -d' in s:
-              sys.exit('upx -d already present in ' + p)
-          s = s.replace(anchor, anchor + '\tupx -d $(1)/usr/bin/easytier-core\n', 1)
-          open(p, 'w').write(s)
-          print('patched', p)
-          PY
-          grep -q 'upx -d $(1)/usr/bin/easytier-core' package/luci-app-easytier/easytier/Makefile ||
-              { echo "::error::the upx -d line did not land in the Makefile"; exit 1; }
-
-          python3 - <<'PY'
-          import re
-          import sys
-
-          CFG = 'package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier'
-          INIT = 'package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier'
-
-          def read(path):
-              with open(path, encoding='utf-8') as fh:
-                  return fh.read()
-
-          def write(path, text):
-              with open(path, 'w', encoding='utf-8', newline='\n') as fh:
-                  fh.write(text)
-
-          def must(cond, msg):
-              if not cond:
-                  sys.exit('::error::' + msg)
-
-          # 默认值：mtu 1400（1380 会让每个隧道字节多 7% 包数）；显式开多线程（上游默认开，但启动脚本空值时会传 false）；worker 按核数给 2 个。
-          s = read(CFG)
-          must('config easytier' in s, CFG + ' has no config easytier section')
-          for key, val in (('mtu', '1400'), ('multi_thread', '1'),
-                           ('multi_thread_count', '2'), ('smoltcp', '0'),
-                           ('log', 'off')):
-              if re.search(r'^\s*option %s\s' % key, s, re.M):
-                  print('  keep  %s (already set upstream)' % key)
-                  continue
-              if not s.endswith('\n'):
-                  s += '\n'
-              s += "\toption %s '%s'\n" % (key, val)
-              print('  add   %s=%s' % (key, val))
-          write(CFG, s)
-
-          # 启动脚本的四处修复。
-          s = read(INIT)
-          must('start_service() {' in s, 'start_service() is gone from ' + INIT)
-          must('nss-boot-pending' not in s, 'the NSS wait is already in ' + INIT)
-
-          anchor = 'start_service() {\n'
-          wait = (
-              anchor
-              + '\t# nss-offload arms /etc/nss-boot-pending at boot and re-checks\n'
-              + '\t# 25 s later that the NSS core and eth0 came up.  This script\n'
-              + '\t# carries the same START=99 as that service and, a few seconds\n'
-              + '\t# in, commits uci and reloads network and firewall - rebuilding\n'
-              + '\t# exactly the interfaces the check is about to read.  A check that\n'
-              + '\t# lands mid-reload writes /etc/nss-disabled, and from the next\n'
-              + '\t# boot NSS is skipped entirely: the data plane falls back to the\n'
-              + '\t# two A53s and Wi-Fi throughput halves.  Wait the window out\n'
-              + '\t# first; 60 s is the check bound plus slack, and after it the flag\n'
-              + '\t# is gone either way.\n'
-              + '\ti=0\n'
-              + '\twhile [ -e /etc/nss-boot-pending ] && [ "$i" -lt 60 ]; do\n'
-              + '\t\tsleep 1\n'
-              + '\t\ti=$((i + 1))\n'
-              + '\tdone\n'
-              + '\t[ "$i" -ge 60 ] && echo "easytier: NSS 自检窗口 60 秒未结束，照常启动"\n'
-          )
-          s = s.replace(anchor, wait, 1)
-
-          # mtu 兜底：空值补 1400，否则实际用的是 core 内置的 1380。
-          line = 'mtu="$(uci -q get easytier.@easytier[0].mtu)"'
-          must(line in s, 'the mtu read is gone from ' + INIT)
-          must('mtu=1400' not in s, 'the mtu fallback is already in ' + INIT)
-          s = s.replace(line, line + '\n\t\t[ -z "$mtu" ] && mtu=1400', 1)
-
-          # 原来的 5 秒定时重载，改成等 NSS 自检标记消失再动网络。
-          old = '\n\t\t\tsleep 5\n'
-          must(old in s, 'the delayed network reload is gone from ' + INIT)
-          new = ('\n\t\t\t# 等 nss-offload 的自检窗口结束再重载，理由同 start_service 开头\n'
-                 '\t\t\tw=0\n'
-                 '\t\t\twhile [ -e /etc/nss-boot-pending ] && [ "$w" -lt 70 ]; do\n'
-                 '\t\t\t\tsleep 1\n'
-                 '\t\t\t\tw=$((w + 1))\n'
-                 '\t\t\tdone\n')
-          s = s.replace(old, new, 1)
-
-          # 接口已存在且指向同一 tun/IP 就不重建，避免开机产生 uci changes。
-          needle = 'uci -q delete network.EasyTier'
-          must(needle in s, 'the network.EasyTier delete is gone from ' + INIT)
-          i = s.index(needle)
-          start = s.rfind('\n', 0, i) + 1
-          end = s.index('\n', i)
-          indent = s[start:i]
-          block = (
-              indent + '# 接口已存在且指向同一个 tun 与 IP 就不重建：每次开机 delete 再\n'
-              + indent + '# create 都会留下 uci changes，随后那次整份 network reload 正是\n'
-              + indent + '# 撞上 nss-offload 自检窗口的重载。\n'
-              + indent + 'if [ "$(uci -q get network.EasyTier.device)" != "$tunname" ] ||\n'
-              + indent + '   [ "$(uci -q get network.EasyTier.ipaddr)" != "$ipaddr" ]; then\n'
-              + indent + '\tuci -q delete network.EasyTier >/dev/null 2>&1\n'
-              + indent + 'fi'
-          )
-          s = s[:start] + block + s[end:]
-
-          # 只 ifup 新接口，不整份 reload：整份 reload 会重建 br-lan，5G 的 BSS 会消失再回来。
-          old = '[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1'
-          must(old in s, 'the network reload is gone from ' + INIT)
-          new = ('[ -n "$(uci changes network)" ] && uci commit network && '
-                 '{ ifup EasyTier >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1; }')
-          s = s.replace(old, new)
-          print('network reload -> ifup EasyTier: %d site(s)' % s.count('ifup EasyTier'))
-          write(INIT, s)
-
-          s = read(INIT)
-          for mark in ('nss-boot-pending', 'mtu=1400', 'network.EasyTier.device',
-                       'ifup EasyTier'):
-              must(mark in s, 'patch did not land: ' + mark)
-          print('init patched: NSS wait, mtu fallback, idempotent interface, ifup')
-          PY
-          bash -n package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier
-          echo "  ok   init script still parses"
-          grep -n "option mtu\|option multi_thread" \
-              package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier
-
-          {
-            echo 'CONFIG_PACKAGE_kmod-tun=y'
-            echo 'CONFIG_PACKAGE_easytier=y'
-            echo 'CONFIG_PACKAGE_luci-app-easytier=y'
-            echo 'CONFIG_PACKAGE_luci-compat=y'
-            echo '# CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is not set'
-          } >> .config
-          make defconfig
-
-          for sym in CONFIG_PACKAGE_kmod-tun CONFIG_PACKAGE_easytier \
-                     CONFIG_PACKAGE_luci-app-easytier CONFIG_PACKAGE_luci-compat; do
-            grep -q "^${sym}=y" .config ||
-                { echo "::error::$sym did not survive defconfig"; exit 1; }
-            echo "  ok   $sym"
-          done
-          grep -qx '# CONFIG_EASYTIER_INCLUDE_WEBCONSOLE is not set' .config ||
-              { echo "::error::easytier-web came back on - image size grew"; exit 1; }
-          echo "  ok   easytier-web excluded"
+          # 选中 kmod-tun / easytier / LuCI 界面，显式关掉 web 控制台，再核对一遍。
+          bash "$GITHUB_WORKSPACE/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" easytier
       - name: 校验必需配置项
         run: |
           cd openwrt
@@ -669,81 +457,7 @@ jobs:
       - name: 生成发布说明
         run: |
           cd "$GITHUB_WORKSPACE"
-          if grep -q '\.manifest$' "$FIRMWARE/sha256sums"; then
-            grep -v '\.manifest$' "$FIRMWARE/sha256sums" > "$FIRMWARE/sha256sums.clean"
-            mv "$FIRMWARE/sha256sums.clean" "$FIRMWARE/sha256sums"
-          fi
-          {
-          echo 'OpenWrt `'"$OPENWRT_REF"'` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬件加速'
-          echo
-          cat <<'EOF'
-          ## 本版内容
-
-          - **EasyTier 2.7.0**：`easytier-core` 守护进程 + `luci-app-easytier` 配置界面，入口在 LuCI 的 **VPN → EasyTier**
-          - **不含 `easytier-web`**：Web 控制台是另一份独立二进制（十几 MB），本固件不带
-          - `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
-          - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
-          - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
-
-          ## 本版为「开 EasyTier 后 WiFi 掉速」所做的改动
-
-          - **MTU 默认 1380 → 1400**：原来 `mtu` 选项为空时用的是 core 内置的 1380，隧道里每个字节多约 7% 的包数，且在会丢 ICMP 的路径上是典型的黑洞症状
-          - **显式开启多线程**：`multi_thread=1`、`multi_thread_count=2`。EasyTier 2.7.0 上游把默认值改成了开，但这份 LuCI 启动脚本在选项为空时会**显式传 `--multi-thread false`**——等于在这台 2 核机器上用单核跑隧道加解密。界面里那个勾选框现在默认是勾上的
-          - **启动时先等 NSS 自检窗口结束**：`nss-offload` 开机时放 `/etc/nss-boot-pending`，25 秒后复查 NSS 核与 eth0 是否起来；本脚本与它同为 `START=99`，原来 5 秒后就重载 network/firewall，正好重建它要读的接口。一旦被判成 LAN 不通，它会写下 `/etc/nss-disabled`，**之后每次开机整机都走 CPU 慢路径，WiFi 吞吐腰斩**。现在先等这个标记消失（最多 60 秒）再动网络
-          - **`network.EasyTier` 改为幂等**：接口已存在且指向同一个 tun 与 IP 就不删不建，少掉每次开机的一次整份 network reload
-          - **新增 `/etc/sysctl.d/45-easytier.conf`**：隧道 socket 收发缓冲上限提到 8 MB（内核默认 208 KiB，600 Mbit/s × 30 ms 的 BDP 约 2.2 MB，缓冲先满就先丢包）、`tcp_mtu_probing=1`（防 PMTU 黑洞）、`tcp_slow_start_after_idle=0`
-
-          - **`network.EasyTier` 只 `ifup`，不再整份 reload**：原来建好接口后跑 `/etc/init.d/network reload`，会把 br-lan 重建一遍，无线 vif 跟着重新评估——5G 的 BSS 就在那一刻消失再回来
-
-          以上全部是**默认值**，LuCI 里仍可逐项改回；sysctl 那份直接改文件即可。
-
-          ## 关于 5G 要等一会儿才出现
-
-          这是平台时序，不是本版引入的：ath11k 在开机约 **25 秒**时把数据面交给 NSS（说明写在 `/etc/modules.d/32-qca-nss-drv` 里），射频在那之后才真正能收能发，hostapd 的 BSS 也就等到那时才开始发 beacon。本版能做的是**不额外再把它打断一次**——上面那条 `ifup` 改动就是为这个。
-
-          5G 固定在信道 36 + HE80（5150–5250，免 DFS），所以没有雷达检测那 60 秒。如果实测超过一分钟还不出现，那是 handover 失败而不是慢，跑一次 `sh /tmp/5g-boot-diag.sh` 看时间线就能定位。
-
-          ## 下载哪个
-
-          | 文件 | 什么时候用 |
-          |---|---|
-          | `...rc3000v1-HW-B-squashfs-sysupgrade.bin` | 路由器已经在跑 OpenWrt |
-          | `...rc3000v1-HW-B-squashfs-factory.ubi` | 路由器还是原厂固件 |
-
-          ## 刷机
-
-          前置条件：**先刷 FlyFish-go 的 U-Boot**。原厂 U-Boot 的网页升级只接受带 H3C 校验头的固件，刷不了这里的文件。
-
-          ```sh
-          # 已经在跑 OpenWrt
-          sysupgrade -n openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-sysupgrade.bin
-
-          # 原厂固件 + 第三方 U-Boot
-          sysupgrade -n -F openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-factory.ubi
-          ```
-
-          `-n` 表示不保留旧配置。跨版本升级建议不带配置，刷完重新设一遍。
-
-          ## 刷完之后
-
-          1. 浏览器打开 `http://192.168.10.1`，首次登录没有密码
-          2. 配 EasyTier：**VPN → EasyTier**，打开开关，填网络名和密钥，保存并应用
-          3. 看组网状态：同一页的「连接信息」，对端、路由、连接器都在那里
-          EOF
-          echo
-          echo '## 校验'
-          echo
-          echo '```'
-          cat "$FIRMWARE/sha256sums"
-          echo '```'
-          echo
-          echo '## 构建信息'
-          echo
-          echo '```'
-          cat build-info.txt
-          echo '```'
-          } > release-notes.md
-          cat release-notes.md
+          bash fix/release-notes.sh "$FIRMWARE" release-notes.md
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:

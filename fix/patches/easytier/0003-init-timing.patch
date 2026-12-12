@@ -1,0 +1,71 @@
+--- a/package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier
++++ b/package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier
+@@ -224,6 +224,7 @@
+ 		vpn_portal_clients="$(uci -q get easytier.@easytier[0].vpn_portal_clients)"
+ 		vpn_portal_private_key="$(uci -q get easytier.@easytier[0].vpn_portal_private_key)"
+ 		mtu="$(uci -q get easytier.@easytier[0].mtu)"
++		[ -z "$mtu" ] && mtu=1400
+ 		default_protocol="$(uci -q get easytier.@easytier[0].default_protocol)"
+ 		disable_encryption="$(uci -q get easytier.@easytier[0].disable_encryption || echo 0)"
+ 		whitelist="$(uci -q get easytier.@easytier[0].whitelist)"
+@@ -361,7 +362,12 @@
+ 		# Check if auto_config_interface is enabled
+ 		if [ "$auto_config_interface" = "1" ]; then
+ 			echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 自动网络接口配置已启用" >>/tmp/easytier.log
+-                	uci -q delete network.EasyTier >/dev/null 2>&1
++                	# 已存在且指向同一个 tun 与 IP 就不重建：每次开机 delete 再 create
++                	# 都会留下 uci changes，随后那次整份 reload 正是撞上自检窗口的那个。
++                	if [ "$(uci -q get network.EasyTier.device)" != "$tunname" ] ||
++                	   [ "$(uci -q get network.EasyTier.ipaddr)" != "$ipaddr" ]; then
++                		uci -q delete network.EasyTier >/dev/null 2>&1
++                	fi
+ 		        if [ -z "$(uci -q get network.EasyTier)" ];  then				
+ 			       uci set network.EasyTier='interface'
+                        		if [ -z "$ipaddr" ]; then
+@@ -910,6 +916,17 @@
+ }
+ 
+ start_service() {
++	# nss-offload 开机放 /etc/nss-boot-pending，25 秒后复查 NSS 核与
++	# eth0 是否起来。本脚本与它同为 START=99，原来 5 秒后就提交 uci 并
++	# 重载 network/firewall，正好重建它要读的接口；一旦被判成 LAN 不通
++	# 就写下 /etc/nss-disabled，此后每次开机 NSS 都被跳过、整机走 CPU，
++	# WiFi 吞吐腰斩。先等这个窗口过去（60 秒上限）。
++	i=0
++	while [ -e /etc/nss-boot-pending ] && [ "$i" -lt 60 ]; do
++		sleep 1
++		i=$((i + 1))
++	done
++	[ "$i" -ge 60 ] && echo "easytier: NSS 自检窗口 60 秒未结束，照常启动"
+ 	echo "start.."
+ 	cputype=$(uname -ms | tr ' ' '_' | tr '[A-Z]' '[a-z]')
+         [ -n "$(echo $cputype | grep -E "linux.*armv.*")" ] && cpucore="arm" 
+@@ -936,12 +953,17 @@
+ 	if [ -n "$(uci changes network)" ] || [ -n "$(uci changes firewall)" ]; then
+ 		echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 检测到配置变更，将在5秒后后台重载网络、防火墙... " >>/tmp/easytier.log
+ 		(
+-			sleep 5
++			# 等 nss-offload 自检窗口结束再重载，理由同 start_service 开头
++			w=0
++			while [ -e /etc/nss-boot-pending ] && [ "$w" -lt 70 ]; do
++				sleep 1
++				w=$((w + 1))
++			done
+ 			# 使用锁文件防止重复重载
+ 			LOCK_FILE="/var/lock/easytier_reload.lock"
+ 			if [ ! -f "$LOCK_FILE" ]; then
+ 				touch "$LOCK_FILE"
+-				[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1
++				[ -n "$(uci changes network)" ] && uci commit network && { ifup EasyTier >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1; }
+ 				[ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
+ 				echo "$(date '+%Y-%m-%d %H:%M:%S') easytier : 网络配置重载完成 " >>/tmp/easytier.log
+ 				rm -f "$LOCK_FILE"
+@@ -981,7 +1003,7 @@
+                 			LOCK_FILE="/var/lock/easytier_reload.lock"
+                 			if [ ! -f "$LOCK_FILE" ]; then
+                 				touch "$LOCK_FILE"
+-                				[ -n "$(uci changes network)" ] && uci commit network && /etc/init.d/network reload >/dev/null 2>&1
++                				[ -n "$(uci changes network)" ] && uci commit network && { ifup EasyTier >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1; }
+                 				[ -n "$(uci changes firewall)" ] && uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1
+                 				rm -f "$LOCK_FILE"
+                 			fi

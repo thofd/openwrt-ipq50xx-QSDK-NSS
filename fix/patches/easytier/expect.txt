@@ -1,0 +1,10 @@
+# 打完补丁后必须能在文件里找到这些文字；每行 "路径|必须出现的文字"，# 开头与空行跳过。
+package/luci-app-easytier/easytier/Makefile|--tries=3
+package/luci-app-easytier/easytier/Makefile|upx -d $(1)/usr/bin/easytier-core
+package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier|option mtu '1400'
+package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier|option multi_thread '1'
+package/luci-app-easytier/luci-app-easytier/root/etc/config/easytier|option multi_thread_count '2'
+package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier|nss-boot-pending
+package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier|mtu=1400
+package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier|network.EasyTier.device
+package/luci-app-easytier/luci-app-easytier/root/etc/init.d/easytier|ifup EasyTier

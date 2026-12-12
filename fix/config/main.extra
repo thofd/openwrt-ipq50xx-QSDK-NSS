@@ -1,0 +1,6 @@
+# 追加到 .config 末尾的选项（kconfig 从上往下读，后面的值覆盖种子）。
+# 256K 块：1024K 省 0.36MB 闪存却多吃约 2.25MB 内存，这台只有 173MB。
+CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256
+# ccache 的开关在 DEVEL 下才可见，否则 kconfig 静默丢弃。
+CONFIG_DEVEL=y
+CONFIG_CCACHE=y

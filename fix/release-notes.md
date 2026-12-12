@@ -1,0 +1,66 @@
+OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬件加速
+
+## 本版内容
+
+- **EasyTier 2.7.0**：`easytier-core` 守护进程 + `luci-app-easytier` 配置界面，入口在 LuCI 的 **VPN → EasyTier**
+- **不含 `easytier-web`**：Web 控制台是另一份独立二进制（十几 MB），本固件不带
+- `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
+- 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
+- **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
+
+## 本版为「开 EasyTier 后 WiFi 掉速」所做的改动
+
+- **MTU 默认 1380 → 1400**：原来 `mtu` 选项为空时用的是 core 内置的 1380，隧道里每个字节多约 7% 的包数，且在会丢 ICMP 的路径上是典型的黑洞症状
+- **显式开启多线程**：`multi_thread=1`、`multi_thread_count=2`。EasyTier 2.7.0 上游把默认值改成了开，但这份 LuCI 启动脚本在选项为空时会**显式传 `--multi-thread false`**——等于在这台 2 核机器上用单核跑隧道加解密。界面里那个勾选框现在默认是勾上的
+- **启动时先等 NSS 自检窗口结束**：`nss-offload` 开机时放 `/etc/nss-boot-pending`，25 秒后复查 NSS 核与 eth0 是否起来；本脚本与它同为 `START=99`，原来 5 秒后就重载 network/firewall，正好重建它要读的接口。一旦被判成 LAN 不通，它会写下 `/etc/nss-disabled`，**之后每次开机整机都走 CPU 慢路径，WiFi 吞吐腰斩**。现在先等这个标记消失（最多 60 秒）再动网络
+- **`network.EasyTier` 改为幂等**：接口已存在且指向同一个 tun 与 IP 就不删不建，少掉每次开机的一次整份 network reload
+- **新增 `/etc/sysctl.d/45-easytier.conf`**：隧道 socket 收发缓冲上限提到 8 MB（内核默认 208 KiB，600 Mbit/s × 30 ms 的 BDP 约 2.2 MB，缓冲先满就先丢包）、`tcp_mtu_probing=1`（防 PMTU 黑洞）、`tcp_slow_start_after_idle=0`
+
+- **`network.EasyTier` 只 `ifup`，不再整份 reload**：原来建好接口后跑 `/etc/init.d/network reload`，会把 br-lan 重建一遍，无线 vif 跟着重新评估——5G 的 BSS 就在那一刻消失再回来
+
+以上全部是**默认值**，LuCI 里仍可逐项改回；sysctl 那份直接改文件即可。
+
+## 关于 5G 要等一会儿才出现
+
+这是平台时序，不是本版引入的：ath11k 在开机约 **25 秒**时把数据面交给 NSS（说明写在 `/etc/modules.d/32-qca-nss-drv` 里），射频在那之后才真正能收能发，hostapd 的 BSS 也就等到那时才开始发 beacon。本版能做的是**不额外再把它打断一次**——上面那条 `ifup` 改动就是为这个。
+
+5G 固定在信道 36 + HE80（5150–5250，免 DFS），所以没有雷达检测那 60 秒。如果实测超过一分钟还不出现，那是 handover 失败而不是慢，跑一次 `sh /tmp/5g-boot-diag.sh` 看时间线就能定位。
+
+## 下载哪个
+
+| 文件 | 什么时候用 |
+|---|---|
+| `...rc3000v1-HW-B-squashfs-sysupgrade.bin` | 路由器已经在跑 OpenWrt |
+| `...rc3000v1-HW-B-squashfs-factory.ubi` | 路由器还是原厂固件 |
+
+## 刷机
+
+前置条件：**先刷 FlyFish-go 的 U-Boot**。原厂 U-Boot 的网页升级只接受带 H3C 校验头的固件，刷不了这里的文件。
+
+```sh
+# 已经在跑 OpenWrt
+sysupgrade -n openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-sysupgrade.bin
+
+# 原厂固件 + 第三方 U-Boot
+sysupgrade -n -F openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-factory.ubi
+```
+
+`-n` 表示不保留旧配置。跨版本升级建议不带配置，刷完重新设一遍。
+
+## 刷完之后
+
+1. 浏览器打开 `http://192.168.10.1`，首次登录没有密码
+2. 配 EasyTier：**VPN → EasyTier**，打开开关，填网络名和密钥，保存并应用
+3. 看组网状态：同一页的「连接信息」，对端、路由、连接器都在那里
+
+## 校验
+
+```
+@SHA256SUMS@
+```
+
+## 构建信息
+
+```
+@BUILD_INFO@
+```

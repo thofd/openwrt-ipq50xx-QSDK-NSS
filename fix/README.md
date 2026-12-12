@@ -1,0 +1,52 @@
+# fix —— 构建时对上游代码做的改动
+
+`build.yml` 只负责「什么时候做什么」，具体改什么都在这个目录里，改起来不用碰工作流。
+
+```
+fix/
+├── apply.sh                     打补丁 + 核对关键行
+├── config.sh                    往 .config 追加选项 + defconfig + 核对
+├── easytier.sh                  拉 EasyTier、验版本、取 UPX、打补丁
+├── release-notes.sh             用 release-notes.md 渲染发布说明
+├── release-notes.md             发布说明正文（@OPENWRT_REF@ / @SHA256SUMS@ / @BUILD_INFO@ 三个占位符）
+├── config/
+│   ├── main.extra               → 追加到 .config（squashfs 256K、ccache）
+│   ├── main.expect              这些行必须出现在 .config 里
+│   ├── easytier.extra           → 追加到 .config（kmod-tun、easytier、LuCI、无 web 控制台）
+│   └── easytier.expect
+└── patches/
+    └── easytier/
+        ├── 0001-makefile-unpack.patch   Makefile：wget 加重试、装完 `upx -d`
+        ├── 0002-config-defaults.patch   默认配置：mtu 1400 / 多线程 / smoltcp=0
+        ├── 0003-init-timing.patch       启动脚本：NSS 等待、幂等接口、ifup 而不是整份 reload
+        └── expect.txt                   打完必须能在文件里找到这些文字
+```
+
+补丁的基准是 EasyTier 的 `luci-app-easytier` 上游（`0003` 与 `9c51d3f` 的原文逐字节对应）。
+上游一改就可能打不上，这时 `apply.sh` 会打出 `patch` 的原文并 `::error::` 退出，不会静默跳过。
+
+## 为什么是这些改动
+
+| 补丁 | 改了什么 | 为什么 |
+|---|---|---|
+| 0001 | `make` 装完把 `easytier-core` 解包 | UPX 打包态启动瞬间把 18.8 MB 解压进不可回收的匿名内存；解包只多 1.69 MB 闪存，换回的是可回收的页缓存。打包和解包的 UPX 必须认识同一格式，所以 `easytier.sh` 把 UPX 钉在 4.2.4 并校验 sha256 |
+| 0001 | wget 加 `--tries=3 --timeout=120` | 二进制是从 GitHub Releases 拉的，偶发 5xx 会让整次构建白跑 |
+| 0002 | `mtu=1400`、`multi_thread=1`、`multi_thread_count=2` | `mtu` 空值时用的是 core 内置的 1380（每个隧道字节多 7% 包数、易撞 PMTU 黑洞）；2.7.0 上游默认开多线程，但这份脚本空值时会显式传 `--multi-thread false`，等于 2 核跑单核 |
+| 0003 | 等 `/etc/nss-boot-pending` 消失再动网络 | `nss-offload` 与本脚本同为 `START=99`，原来 5 秒后就重载 network/firewall，正好打断它 25 秒的自检；一旦被判成 LAN 不通就写 `/etc/nss-disabled`，此后整机走 CPU，WiFi 吞吐腰斩 |
+| 0003 | `network.EasyTier` 幂等 + 只 `ifup` | 每次开机 delete 再 create 必留 uci changes，随后那次整份 reload 会重建 br-lan，5G 的 BSS 消失再回来 |
+
+## 已删掉的旧改法（别再加回来）
+
+`DEVICE_PACKAGES` 里的 `-kmod-usb3 -kmod-fs-ext4 -e2fsprogs` 那一串**不起作用**：它摘不掉
+`qualcommax` target 的 `DEFAULT_PACKAGES`。20261212_112805 这版把两版镜像解包逐文件比过，
+`ext4.ko` / `e2fsck` / `xhci-hcd.ko` 该在的还在（上一版是 manifest 写了 PRESENT 但文件没落盘，
+精简成单 profile 后才真的装进去）。要去掉这 0.46 MB，只能改 `target/linux/qualcommax/target.mk`
+的 `DEFAULT_PACKAGES`，或者对这四个包写 `# CONFIG_PACKAGE_xxx is not set` 试一次
+（有被镜像安装阶段报缺包的风险）。
+
+## 加一个新补丁
+
+1. 在 `patches/<阶段>/` 放 `NNNN-说明.patch`，路径从 openwrt 根算起（`a/target/...`、`b/target/...`，
+   `patch -p1` 直接吃）；
+2. 要核对的文字写进同目录 `expect.txt`，一行一个 `文件|文字`；
+3. 需要新的调用点时，在 `build.yml` 里加一行 `bash fix/apply.sh "$GITHUB_WORKSPACE/openwrt" <阶段>`。
