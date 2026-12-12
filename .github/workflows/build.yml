@@ -1,38 +1,19 @@
-name: Build NSS images (H3C Magic RC3000 HW-B-V1)
+name: Build RC3000 v1 firmware
 
-# One tree, one build, one release: the CMCC PZ-L8 and the four H3C Magic
-# revisions share the kernel and the whole NSS stack, and only differ in DTB,
-# BDF and (on three of them) the switch driver.  Building them together keeps
-# a single "latest" release, so neither family can hide the other, and halves
-# the runner time of two separate 55-minute builds.
+# One board, one image, one release.  h3c_magic-rc3000-v1 (silkscreen HW-B) is
+# the only target here; the PZ-L8, the nx30 and the other two RC3000 revisions
+# are not built, and nothing in this file serves them any more.
 #
-# The cost of that choice is coupling: a broken H3C DTB fails the run and the
-# PZ-L8 images do not get published either.  If that ever becomes annoying,
-# split the device list, not the workflow.
-# Auto-build on push to main was removed on purpose: promoting a reviewed
-# branch (fast-forwarding main) must not silently launch a full 5-device
-# build.  A release is now published explicitly via workflow_dispatch on main
-# (make_release=true, devices=...), so exactly one board is built and tagged.
+# A build is published explicitly: promoting a reviewed branch to main must not
+# silently start a 45-minute run, so there is no push trigger, and the release
+# is created by the run itself.
 on:
-  # push:
-  #   branches: [ main ]
-  #   paths-ignore: [ 'docs/**', 'README.md', '**.md' ]
-  pull_request:
-    branches: [ main ]
-    paths-ignore: [ 'docs/**', 'README.md', '**.md' ]
   workflow_dispatch:
     inputs:
       openwrt_ref:
         description: 'OpenWrt tag or commit to build against'
         required: false
         default: 'v25.12.6'
-      # Blank means "every device below".  Naming a subset builds only those,
-      # which is what you want when you are flashing one board and do not need
-      # the other four rootfs images.  Names must match DEVICES exactly.
-      devices:
-        description: 'Space-separated device subset, e.g. h3c_magic-rc3000-v1 (blank = all)'
-        required: false
-        default: ''
       make_release:
         description: 'Publish a GitHub release with the images'
         type: boolean
@@ -42,57 +23,28 @@ on:
 env:
   OPENWRT_REF: ${{ github.event.inputs.openwrt_ref || 'v25.12.6' }}
   TZ: Asia/Shanghai
-  # ccache keeps the object files a run already produced, so the next run only
-  # recompiles what changed.  rules.mk points CCACHE_DIR at $(TOPDIR)/.ccache
-  # and turns compression off (decompressing costs more than it saves on a
-  # local disk, but this one is uploaded), so cap it: entries are evicted
-  # oldest-first and it is the recent ones a rebuild wants anyway.
+  # ccache keeps the object files a run already produced.  The cross compiler
+  # is rebuilt every run, so its mtime never matches: hash it instead, and let
+  # the build systems' touch-without-change patterns through, or the toolchain
+  # pass invalidates most of the cache it just filled.
   CCACHE_MAXSIZE: 4G
-  # The cross compiler is built from source by every run, so its mtime never
-  # matches and a size+mtime check would miss on every single object.  Hash the
-  # binary instead: same compiler, same hash, cache still hits.
   CCACHE_COMPILERCHECK: content
-  # Build systems here touch headers without changing them; without this the
-  # toolchain pass alone invalidates most of the cache it just filled.
   CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_stat_matches
-  # Every device this workflow builds.  Adding one here is not enough: its
-  # profile still has to exist in the image Makefile the patches install.
-  # A manual run can narrow this to one board through the `devices` input;
-  # push and pull_request runs always take the full list.
-  DEVICES: ${{ github.event.inputs.devices || 'cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3' }}
-  # Every build publishes its own binary package repository on gh-pages, one
-  # directory per build.  A kmod depends on kernel=<version>~<vermagic> and
-  # installs nowhere but on an image from the same build, so a single rolling
-  # directory would hand old images packages built against a different kernel.
-  # These directories hold ~6 MB of .apk each, they are never reclaimed by git
-  # (the branch is rewritten as one orphan commit), and Pages caps a site at
-  # 1 GB - hence the hard prune.  Releases are not pruned, so an old image
-  # still downloads; it just cannot install packages any more.
-  KEEP_PAGES: "4"
-  PAGES_BASE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
-
-# One build per branch. A newer push cancels the older run rather than racing
-# it to the Releases page - both would publish with make_latest, and the loser
-# of that race is whichever finishes second, not whichever is newer. Manual
-# runs get their own group per run id so a push cannot cancel them.
-concurrency:
-  group: build-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-
-    # Only the release step needs this, and without it GITHUB_TOKEN is
-    # read-only by default and action-gh-release fails with 403.
     permissions:
       contents: write
-
     steps:
       - name: Checkout this project
         uses: actions/checkout@v4
         with:
           path: pzl8-nss
+      - name: Stamp the build
+        run: |
+          set -eu
+          echo "DATE=$(date '+%Y%m%d_%H%M%S')" >> "$GITHUB_ENV"
 
       - name: Free up disk space
         run: |
@@ -101,7 +53,6 @@ jobs:
                       /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY"
           sudo docker image prune -af || true
           df -h /
-
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
@@ -114,209 +65,76 @@ jobs:
           # CONFIG_CCACHE prepends it to every compiler, so a missing binary
           # would fail the first compile instead of the check that should.
           ccache --version | head -1
-
-      - name: Checkout OpenWrt ${{ env.OPENWRT_REF }}
+      - name: Checkout OpenWrt
         uses: actions/checkout@v4
         with:
           repository: openwrt/openwrt
           ref: ${{ env.OPENWRT_REF }}
           path: openwrt
           fetch-depth: 0
-
       - name: Prepare the tree
-        # No chmod here on purpose: git records setup.sh as 100755 and
-        # actions/checkout preserves it, so if this ever fails with Permission
-        # denied the repository has lost the bit and that is worth seeing.
-        #
-        # Both patches apply either way; CONFIG only picks the seed, and the
-        # seed names a single device, so build the device list here instead.
-        #
-        # "Target Profile" is a kconfig choice - a plain .config can only name
-        # one device, and appending more lines just makes the last one win.
-        # Multi-device builds therefore switch to TARGET_MULTI_PROFILE and set
-        # the per-device symbols from the "Target Devices" menu instead, which
-        # carry a second DEVICE_ in their name (TARGET_DEVICE_<conf>_<profile>).
-        # TARGET_PER_DEVICE_ROOTFS then gives each image only its own board
-        # data, instead of every selected profile's ipq-wifi package.
-        #
-        # No board data is picked globally, and that includes the PZ-L8.  Every
-        # ipq-wifi-* package installs the same two paths, board-2.bin under
-        # IPQ5018/hw1.0 and QCN6122/hw1.0, so a global pick plus a per-device
-        # one is an immediate "trying to overwrite board-2.bin" error at
-        # target/linux/install - 85 minutes in, after everything else built.
-        # Each profile therefore names its own package in DEVICE_PACKAGES; with
-        # per-device rootfs the target metadata turns those into =m (built, not
-        # installed globally), so the per-device rootfs is the only place a BDF
-        # lands.  The check below fails in seconds instead.
         run: |
           set -euo pipefail
-          pzl8-nss/scripts/setup.sh "$GITHUB_WORKSPACE/openwrt"
+          # h3c_magic is the RC3000 seed: the same package set as the PZ-L8 one, minus
+          # htop/iperf3/curl and the libraries they drag in, plus this board's data.
+          # Naming the device makes setup.sh re-seed, so the device symbol ends up as v1
+          # rather than the v2 the seed file carries.
+          CONFIG=h3c_magic DEVICE=h3c_magic-rc3000-v1 \
+              pzl8-nss/scripts/setup.sh "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
 
-          # Stripping the USB and ext4 stack off the H3C boards.  The RC3000 v1
-          # has no USB port at all - ipq5018-magic-mp02.dtsi declares no usb
-          # node - so kmod-usb3, kmod-usb-xhci-hcd, kmod-usb-dwc3 and
-          # kmod-usb-dwc3-qcom can never be modprobed.  Nothing here mounts
-          # ext4 either: the overlay is UBI/ubifs, and the only reason to have
-          # e2fsprogs on a router is a USB disk.  All five arrive from the
-          # qualcommax target's DEFAULT_PACKAGES (nothing in the installed set
-          # depends on them), and a "-pkg" token in DEVICE_PACKAGES is the
-          # supported way to cancel a default.  Measured on the shipped image:
-          # 0.73 MB of squashfs, none of it reachable.
-          #
-          # The edit is a single substitution on the line every H3C profile
-          # shares, and the count is checked both before and after: a Makefile
-          # that quietly stops matching would otherwise look like a successful
-          # slim build that saved nothing.
+          # No USB port on this board and nothing here mounts ext4; the overlay is
+          # UBI/ubifs.  Both packages arrive from the qualcommax target's
+          # DEFAULT_PACKAGES.  Measured on this tree, a "-pkg" token in
+          # DEVICE_PACKAGES does NOT remove a DEFAULT_PACKAGES entry - the edit lands
+          # in the Makefile and the packages still ship - so this buys nothing today.
+          # Kept because it is the supported spelling if that ever changes, and
+          # because deleting it would lose the reason those packages are unwanted.
           IMG=target/linux/qualcommax/image/ipq50xx.mk
           H3C='ath11k-firmware-ipq5018-qcn6122 -wpad-basic-mbedtls wpad-mesh-mbedtls'
           n=$(grep -c "$H3C" "$IMG" || true)
-          echo "device profiles carrying the H3C package line: $n"
           [ "$n" -ge 1 ] ||
               { echo "::error::$IMG has no ${H3C} line to edit"; exit 1; }
-          # Append to the match instead of rewriting the line: the real line
-          # ends in a backslash continuation, and a sed expression that has to
-          # carry that backslash through both pattern and replacement is the
-          # kind of thing that breaks silently.  "&" is the whole match, so the
-          # trailing continuation and the two lines after it stay as they are.
           sed -i "s#$H3C#& -kmod-usb3 -kmod-usb-xhci-hcd -kmod-usb-dwc3 -kmod-usb-dwc3-qcom -kmod-fs-ext4 -e2fsprogs#" "$IMG"
           m=$(grep -c -- '-kmod-fs-ext4' "$IMG" || true)
           [ "$m" -eq "$n" ] ||
               { echo "::error::the USB/ext4 drop landed $m times, expected $n"; exit 1; }
           grep -n -- '-kmod-fs-ext4' "$IMG"
 
-          # setup.sh already ran one defconfig, and that pass cached the device
-          # metadata it parsed out of these image Makefiles into tmp/
-          # (.targetinfo, .config-target.in).  Editing the Makefile afterwards
-          # leaves that cache stale, and the -pkg tokens never reach the package
-          # list: on the first run of this change the openssl drop (drive by the
-          # seed) took effect and every kmod drop (driven by DEVICE_PACKAGES)
-          # did not.  Drop the cache so the next defconfig re-reads the file.
+          # setup.sh already ran one defconfig, and that pass cached the device metadata
+          # it parsed out of these image Makefiles into tmp/ (.targetinfo,
+          # .config-target.in).  The edit above is only visible to the next parse, so the
+          # -pkg tokens would never reach the package list.  Drop the cache.
           rm -rf tmp
-          echo "tmp/ cleared - device metadata will be re-read from the Makefile"
 
-          # setup.sh has just run a single-device defconfig, which installs that
-          # device's board data as =y (the target metadata gives every package a
-          # "default y if DEFAULT_<pkg>" and the device symbol selects it).
-          # Drop both the device choice and that pick, so the multi-device pass
-          # below recomputes it as =m - built, but installed only into the
-          # per-device rootfs.  Leaving it at =y is what killed the last build.
-          #
-          # Every profile package walks the same path, so the wpad swap has to
-          # be dropped here too: the single-device pass leaves an explicit
-          # CONFIG_PACKAGE_wpad-mesh-mbedtls=y behind, and an explicit value
-          # survives defconfig - only a deleted line gets recomputed to the
-          # MODULE_DEFAULT =m that the per-device rootfs needs.  Deleting the
-          # ipq-wifi pick alone was why the first mesh build failed here.
-          sed -i -e '/^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_/d' \
-                 -e '/^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$/d' \
-                 -e '/^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$/d' \
-                 -e '/^CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=/d' .config
           {
-            echo "CONFIG_TARGET_MULTI_PROFILE=y"
-            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
-            # Keep squashfs at the 256 KiB default.  An earlier build raised
-            # this to 1024 KiB to shave ~0.36 MB off the flash image, but the
-            # kernel caches three blocks, so 1024 KiB costs ~2.25 MB MORE RAM
-            # (3 * (1024-256) KiB) on this 256 MB device.  With RAM usage over
-            # 90% that trade is wrong; pin 256 explicitly so defconfig cannot
-            # drift back to a larger value.  See OpenWrt "Saving firmware
-            # space and RAM".
-            echo "CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256"
-            # htop, iperf3 and curl are explicit =y lines in the seed, not
-            # entries in the target's DEFAULT_PACKAGES, so a "-pkg" token in
-            # DEVICE_PACKAGES cannot reach them - the first run kept all three.
-            # kconfig reads .config top to bottom and the last assignment wins,
-            # so the seed's =y is cancelled here instead.  The libraries they
-            # dragged in (libncurses/libcurl/libnghttp2/terminfo) are explicit
-            # =y in the seed too, which is why they are named as well; anything
-            # another package still needs comes back on its own.
-            for p in htop iperf3 curl libiperf3 libcurl libncurses libnghttp2 \
-                     terminfo; do
-              echo "# CONFIG_PACKAGE_${p} is not set"
-            done
-            # A failed run still produced tens of thousands of correct object
-            # files, and the next one should not pay for them again.  Set here
-            # rather than in the seed so it covers both config profiles.
-            #
-            # DEVEL is not optional here.  Config-devel.in declares ccache as
-            # `bool "Use ccache" if DEVEL`, so without DEVEL the symbol has no
-            # visible prompt and kconfig recomputes it to its default (n) no
-            # matter what .config says - the value is silently dropped and the
-            # build runs uncached.  Turning DEVEL on only reveals prompts; it
-            # does not change the default of anything inside it.
-            echo "CONFIG_DEVEL=y"
-            echo "CONFIG_CCACHE=y"
-            for dev in $DEVICES; do
-              echo "CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${dev}=y"
-            done
+            # 256 KiB, not 1024: the kernel caches three blocks, so 1024 costs ~2.25 MB
+            # more RAM on a 173 MB box to save 0.36 MB of flash.  Pinned explicitly so
+            # defconfig cannot drift.
+            echo 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256'
+            # ccache only gets a visible prompt under DEVEL; without it kconfig drops the
+            # value silently and the build runs uncached.
+            echo 'CONFIG_DEVEL=y'
+            echo 'CONFIG_CCACHE=y'
+            echo 'CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_h3c_magic-rc3000-v1=y'
           } >> .config
           make defconfig
-          grep -E '^CONFIG_TARGET_(MULTI_PROFILE|PER_DEVICE_ROOTFS)=' .config
-          grep -qx 'CONFIG_CCACHE=y' .config \
-            || { echo "::error::CONFIG_CCACHE did not survive defconfig (is CONFIG_DEVEL=y set?)"; exit 1; }
-          # Same silent-drop hazard as ccache: TARGET_SQUASHFS_BLOCK_SIZE is an
-          # int under TARGET_ROOTFS_SQUASHFS, and an invisible int falls back to
-          # its default (256) without complaining.  Read it back, so a block
-          # size that never took effect cannot look like a successful run that
-          # simply produced the same size as last time.
-          grep -qx 'CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256' .config \
-            || { echo "::error::CONFIG_TARGET_SQUASHFS_BLOCK_SIZE did not survive defconfig"; grep -E 'BLOCK_SIZE|ROOTFS_SQUASHFS' .config; exit 1; }
-          for dev in $DEVICES; do
-            grep -q "^CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_${dev}=y" .config \
-              || { echo "MISSING device: ${dev}"; grep -E '^CONFIG_TARGET_' .config; exit 1; }
+          for sym in CONFIG_CCACHE=y CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256 \
+                     CONFIG_TARGET_DEVICE_qualcommax_ipq50xx_DEVICE_h3c_magic-rc3000-v1=y; do
+            grep -qx "$sym" .config ||
+                { echo "::error::$sym did not survive defconfig"; grep -E 'CCACHE|SQUASHFS_BLOCK|TARGET_DEVICE' .config; exit 1; }
+            echo "  ok   $sym"
           done
-          # A globally installed ipq-wifi package means a board-2.bin in the
-          # shared rootfs, which the per-device rootfs of another board then
-          # tries to overwrite.  Catch it now rather than after the build.
-          if grep -E '^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$' .config; then
-            echo "::error::global ipq-wifi pick found - board data must come from DEVICE_PACKAGES only"
-            exit 1
-          fi
-          # The shipped wireless config used to carry a disabled 802.11s vif.
-          # Even disabled it occupies a row in LuCI and its mesh vdev is still
-          # offered to the radio at bring-up, so it is gone: a board that wants
-          # mesh should create it explicitly, with its channel pinned.
+
+          # A disabled 802.11s vif still occupies a row in LuCI and is still offered to
+          # the radio at bring-up, so the shipped wireless config has none.
           if grep -q "config wifi-iface 'mesh0'" files/etc/config/wireless; then
             echo "::error::mesh0 is back in the shipped wireless config - it shows up in LuCI"
             exit 1
           fi
           echo "  ok   no mesh vif in the shipped wireless config"
 
-      # The image has to name the directory its own packages will be published
-      # under, so the tag is decided before the build rather than in the
-      # metadata step after it.  files/ is copied over the tree at
-      # rootfs_prepare, which is later than package/install, so this file wins
-      # over the list the build generates from feeds.conf (that list points at
-      # the official target feed, whose kmods were built against a different
-      # kernel and install nowhere).
-      #
-      # The official target and kmods feeds are left out on purpose.  Only the
-      # user-space feeds stay, and they are listed by release rather than by
-      # snapshot so that base/luci keep matching the image's libraries.
-      - name: Point apk at this build's own package repository
-        run: |
-          set -eu
-          DATE=$(date '+%Y%m%d_%H%M%S')
-          echo "DATE=$DATE" >> "$GITHUB_ENV"
-          mkdir -p openwrt/files/etc/apk/repositories.d
-          {
-            # first, so a kmod resolves here before an official source claims it
-            echo "$PAGES_BASE/build-$DATE/packages.adb"
-            for f in base luci packages routing telephony video; do
-              echo "https://downloads.openwrt.org/releases/${OPENWRT_REF#v}/packages/aarch64_cortex-a53/$f/packages.adb"
-            done
-          } > openwrt/files/etc/apk/repositories.d/distfeeds.list
-          cat openwrt/files/etc/apk/repositories.d/distfeeds.list
-
-      # SONiC fullcone NAT from openwrt-sonic-fullcone: its kernel, libnftnl,
-      # nftables and fw4 patches and the LuCI options, put in place by that
-      # project's own script.  CI-only for the same reason as Argon below.  There
-      # is nothing to select afterwards - it builds into nft_masq, xt_MASQUERADE
-      # and packages the image already has - and the image ships with it off.
       - name: Add SONiC fullcone NAT
-        env:
-          FULLCONE_REPO: https://github.com/mufeng05/openwrt-sonic-fullcone
         run: |
           set -euo pipefail
           git clone --depth 1 "$FULLCONE_REPO" fullcone
@@ -340,14 +158,7 @@ jobs:
           # that was applied.
           [ "$(git ls-remote "$FULLCONE_REPO" HEAD | cut -f1)" = "$FULLCONE_SHA" ] ||
               { echo "::error::fullcone master moved during this step, re-run it"; exit 1; }
-
-      # Argon is not in OpenWrt's luci feed, so it is cloned here rather than by
-      # setup.sh - a local build should not depend on a network fetch it did not
-      # ask for, and the seed config stays free of a symbol that only resolves
-      # in CI.  The package lives in package/ and needs no feed machinery.
       - name: Add the Argon theme
-        env:
-          ARGON_REPO: https://github.com/jerrykuku/luci-theme-argon.git
         run: |
           set -eu
           git clone --depth 1 "$ARGON_REPO" openwrt/package/luci-theme-argon
@@ -383,23 +194,7 @@ jobs:
           cd openwrt
           echo 'CONFIG_PACKAGE_luci-theme-argon=y' >> .config
           make defconfig
-
-      # EasyTier (mesh VPN) is not in any OpenWrt feed, and its upstream repo
-      # ships three packages side by side (easytier, easytier-noweb,
-      # luci-app-easytier), so it is cloned into package/ rather than wired in
-      # through feeds.conf - same treatment as Argon above, and for the same
-      # reason: the seed config in config/ stays free of a symbol that only
-      # resolves in CI.
-      #
-      # What lands in the image: easytier-core (prebuilt aarch64 binary that the
-      # package Makefile fetches from the upstream release), easytier-cli,
-      # kmod-tun (built from this tree's kernel, so the vermagic matches) and the
-      # LuCI page under VPN -> EasyTier.  easytier-web is left out on purpose:
-      # it is another ~10 MB of binary for a console nobody opens on a router.
-      # Flip CONFIG_EASYTIER_INCLUDE_WEBCONSOLE below if you want it.
       - name: Add EasyTier
-        env:
-          EASYTIER_REPO: https://github.com/EasyTier/luci-app-easytier.git
         run: |
           set -eu
           git clone --depth 1 "$EASYTIER_REPO" openwrt/package/luci-app-easytier
@@ -656,285 +451,39 @@ jobs:
       - name: Verify the expected packages are selected
         run: |
           cd openwrt
-          # From here on this step is standing in the OpenWrt tree, not in the
-          # project.  The two checkouts are siblings on purpose - the tree
-          # goes to openwrt/, this project to pzl8-nss/ - so a bare
-          # "openwrt/tree/..." resolves to openwrt/openwrt/tree/... and never
-          # exists.  Name the project once here and root the project-relative
-          # paths below on it.  (.config is deliberately NOT rooted: that one
-          # has to be the generated config in this tree.)
-          P=$GITHUB_WORKSPACE/pzl8-nss
           missing=0
+          # The NSS stack and the radio offload.  These are not packages with prompts you
+          # would notice missing: without WIFIOFFLOAD ath11k.ko fails to link, and with
+          # the wrong firmware choice the wifili ABI is silently off.
           for sym in \
             CONFIG_PACKAGE_kmod-qca-nss-drv \
             CONFIG_PACKAGE_kmod-qca-nss-drv-qdisc \
             CONFIG_PACKAGE_kmod-qca-nss-ecm \
-            CONFIG_PACKAGE_kmod-qca-mcs \
             CONFIG_PACKAGE_kmod-qca-nss-dp \
             CONFIG_PACKAGE_kmod-qca-ssdk \
             CONFIG_PACKAGE_nss-firmware-ipq50xx \
             CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
             CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
-            CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
-            CONFIG_PACKAGE_MAC80211_MESH \
             CONFIG_NSS_FIRMWARE_VERSION_12_5 \
             CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
             CONFIG_PACKAGE_luci-theme-argon
           do
-            if grep -q "^${sym}=y" .config; then
-              echo "  ok   $sym"
-            else
-              echo "  MISS $sym"; missing=1
-            fi
+            grep -q "^${sym}=y" .config || { echo "  MISS $sym"; missing=1; }
           done
-          # kmod-qca-nss-drv-qdisc is not decorative: /etc/init.d/nss-ecm
-          # insmods qca-nss-qdisc unconditionally and logs "insmod failed
-          # (continuing)" on every boot without it, and SQM has no NSS shaper
-          # to talk to.  It is gated on NSS_DRV_SHAPER_ENABLE and
-          # NSS_DRV_IGS_ENABLE, both of which the seeds set, so a defconfig
-          # that drops either silently drops the package too - hence the
-          # check.  The client is built with NSS_QDISC_PPE_ENABLE=n
-          # (feed/qca-nss-clients/Makefile), which is why it links on a part
-          # with no PPE and no bridge-mgr.
-          # kmod-qca-ssdk is what drives the QCA8337 switch on the PZ-L8 and on
-          # three of the four H3C boards, so a build without it is silently
-          # LAN-less.  The DSA drivers are kernel symbols: they live in the
-          # subtarget's config-default and never reach the top-level .config.
-          #
-          # CONFIG_NET_DSA_RTL8365MB is the pre-5.15 name and Kconfig drops it
-          # without a warning, which is how the RC3000 v3 shipped with no
-          # lan1/lan2/lan3 for two builds while this loop stayed green: the
-          # guard was asserting the same stale string the seed carried.  All
-          # three of the 6.12 symbols are checked here, and the object file
-          # itself is verified after the build.
-          for sym in CONFIG_NET_DSA_QCA8K CONFIG_NET_DSA_REALTEK \
-                     CONFIG_NET_DSA_REALTEK_MDIO CONFIG_NET_DSA_REALTEK_RTL8365MB; do
-            if grep -q "^${sym}=y" target/linux/qualcommax/ipq50xx/config-default; then
-              echo "  ok   $sym (config-default)"
-            else
-              echo "  MISS $sym in config-default"; missing=1
-            fi
+          # These are kernel symbols: they live in the subtarget's config-default and
+          # never reach the top-level .config, so read them from there.
+          for sym in CONFIG_NET_DSA_QCA8K CONFIG_NET_DSA_REALTEK_MDIO \
+                     CONFIG_NET_DSA_REALTEK_RTL8365MB; do
+            grep -q "^${sym}=y" target/linux/qualcommax/ipq50xx/config-default ||
+                { echo "  MISS $sym in config-default"; missing=1; }
           done
-          # One BDF per board, all five pulled in through DEVICE_PACKAGES.
-          for dev in cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3; do
-            if grep -q "ipq-wifi-${dev}" target/linux/qualcommax/image/ipq50xx.mk; then
-              echo "  ok   ipq-wifi-${dev}"
-            else
-              echo "  MISS ipq-wifi-${dev} in ipq50xx.mk"; missing=1
-            fi
-          done
-          # kmods that are compiled but deliberately kept out of the image: the
-          # rootfs stays small, and the gh-pages repository serves them, so
-          # `apk add kmod-nft-tproxy` works after flashing.  These are checked with
-          # =m, not =y - defconfig keeps an explicit m, but drops a symbol whose
-          # dependencies it cannot satisfy without a word, and the only symptom
-          # would be a package missing from the published repository.
-          #
-          # The list is short on purpose.  No board in this tree enables a USB
-          # controller (there is no `usb@` node in any of the six DTS files), so
-          # the whole storage / usb-net / usb-serial stack is gone, and with it
-          # the filesystems that need a local block device behind them (exfat,
-          # vfat, ntfs3, f2fs) and the two legacy code pages only vfat uses.
-          # vxlan, gre and bonding are data-centre or LAG features with nothing
-          # to do on a home router.  What is left is what such a box actually
-          # runs: remote mounts (cifs, nfs), transparent proxying (tproxy, and
-          # nft-queue for the NFQUEUE userspace that does the same job by hand),
-          # L2TP, and the diagnostic pair behind ss/netstat plus conntrack.
-          # nls-utf8 stays because cifs wants it for iocharset=utf8.
-          for sym in \
-            CONFIG_PACKAGE_kmod-fs-cifs \
-            CONFIG_PACKAGE_kmod-fs-nfs \
-            CONFIG_PACKAGE_kmod-inet-diag \
-            CONFIG_PACKAGE_kmod-l2tp \
-            CONFIG_PACKAGE_kmod-netlink-diag \
-            CONFIG_PACKAGE_kmod-nf-conntrack-netlink \
-            CONFIG_PACKAGE_kmod-nft-queue \
-            CONFIG_PACKAGE_kmod-nft-tproxy \
-            CONFIG_PACKAGE_kmod-nls-utf8
-          do
-            if grep -q "^${sym}=m$" .config; then
-              echo "  ok   $sym (=m)"
-            else
-              echo "  MISS $sym (=m)"; missing=1
-            fi
-          done
-          # 802.11s needs a wpad that was built with CONFIG_MESH.  The mesh
-          # variant is swapped in per device through DEVICE_PACKAGES, because
-          # the two variants install the same /usr/sbin/wpad: with
-          # TARGET_PER_DEVICE_ROOTFS the profile package is selected as
-          # MODULE_DEFAULT (so =m, built but not installed into the shared
-          # rootfs) and the image step removes wpad-basic-mbedtls from that
-          # board's copy before adding the mesh one.  If this ever comes out
-          # =y the shared rootfs would carry both and the image step would die
-          # on the second /usr/sbin/wpad - an hour and a half in, after
-          # everything else built - so it is asserted here instead.
-          if grep -q '^CONFIG_PACKAGE_wpad-mesh-mbedtls=m$' .config; then
-            echo "  ok   CONFIG_PACKAGE_wpad-mesh-mbedtls (=m)"
-          else
-            echo "  MISS CONFIG_PACKAGE_wpad-mesh-mbedtls (=m)"; missing=1
-          fi
-          if grep -q '^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$' .config; then
-            echo "  BAD  wpad-mesh-mbedtls is =y - it would collide with wpad-basic-mbedtls"
-            missing=1
-          fi
-          for dev in cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3; do
-            blk=$(awk -v d="define Device/${dev}" \
-                     '$0 == d { f = 1 } f && /^endef/ { exit } f' \
-                     target/linux/qualcommax/image/ipq50xx.mk)
-            case "$blk" in
-              *-wpad-basic-mbedtls*wpad-mesh-mbedtls*)
-                echo "  ok   ${dev} swaps in wpad-mesh-mbedtls" ;;
-              *)
-                echo "  MISS ${dev} wpad swap in ipq50xx.mk"; missing=1 ;;
-            esac
-          done
-          # Both radios are offloaded (mask 3) and 802.11s rides on 998, which
-          # hands the mesh vdev to nss_wifi_meshmgr.  Before 998 this had to be
-          # 2 with radio0 on the host path, because NSS had no mesh path: an
-          # offloaded mesh vdev registered looking like an AP, peered, reported
-          # ESTAB at -42 dBm and delivered nothing - rx_bytes 0 on both ends
-          # while tx climbed.  That failure only shows up on air, so the value
-          # that was measured to work is asserted here instead.
-          grep -qx 'ath11k nss_offload_mask=3 nss_refill_hold=3 frame_mode=2' \
-                   $P/files/etc/modules.d/34-ath11k-nss ||
-            { echo "::error::34-ath11k-nss no longer offloads both radios (mask=3 refill_hold=3) as 998 requires"; exit 1; }
-          # Whatever the numbers are, they have to be the same number.  A held
-          # refill ring that NSS is supposed to take over is never filled, and
-          # a ring NSS never takes over is never filled either - both come out
-          # as a radio that receives nothing, which is a boot-time -110 and an
-          # association that fails three times.
-          # Only the live line counts: the comment block above it also spells
-          # out the mask=2 fallback, and sed would happily match that one too.
-          live=$(grep -v '^[[:space:]]*#' $P/files/etc/modules.d/34-ath11k-nss)
-          mask=$(printf '%s\n' "$live" | sed -n 's/.*nss_offload_mask=\([0-9][0-9]*\).*/\1/p')
-          hold=$(printf '%s\n' "$live" | sed -n 's/.*nss_refill_hold=\([0-9][0-9]*\).*/\1/p')
-          [ -n "$mask" ] && [ "$mask" = "$hold" ] ||
-            { echo "::error::nss_offload_mask=$mask but nss_refill_hold=$hold; the Rx refill ring would stay empty"; exit 1; }
-          grep -q "mode 'mesh'" $P/files/etc/config/wireless ||
-            { echo "::error::the shipped 802.11s iface is missing from $P/files/etc/config/wireless"; exit 1; }
+          # One BDF, and it has to reach the image through this board's DEVICE_PACKAGES.
+          grep -q 'ipq-wifi-h3c_magic-rc3000-v1' target/linux/qualcommax/image/ipq50xx.mk ||
+              { echo "  MISS ipq-wifi-h3c_magic-rc3000-v1 in ipq50xx.mk"; missing=1; }
+          [ "$missing" = 0 ] || { echo "::error::the generated config is missing required symbols"; exit 1; }
+          echo "  ok   every required symbol is present"
 
-          # A mesh point takes the radio's channel, so a mesh iface on an ACS
-          # radio never joins: wpa_supplicant logs one line, the iface stays UP
-          # without carrier, and no NSS handle is created - i.e. a shipped image
-          # in which 802.11s silently does nothing.  Measured on the board, so it
-          # is asserted here: enabling mesh0 requires a pinned radio0 channel.
-          set -- $(tr -d "'" < $P/files/etc/config/wireless | awk '
-            /^config / { sec = $3 }
-            $1 == "option" && sec == "mesh0" && $2 == "disabled" { md = $3 }
-            $1 == "option" && sec == "radio0" && $2 == "channel"  { rc = $3 }
-            END { print (md == "" ? "1" : md), (rc == "" ? "auto" : rc) }')
-          if [ "$1" != "1" ] && [ "$2" = "auto" ]; then
-            echo "::error::files/etc/config/wireless enables mesh0 while radio0 is channel=auto; the mesh would never join and no NSS handle would be created"
-            exit 1
-          fi
-          echo "  ok   both radios offloaded, mask and refill_hold agree, mesh iface shipped"
-
-          # The mesh hooks must stand on their own.  The vendor line
-          # (kuncy7/openwrt-nss-edma) reaches them through 199-001, which is
-          # built around the QSDK driver and assumes mac80211 tells ath11k
-          # about NSS state; this tree has its own nss.c in 991 instead.  If a
-          # 401 ever grows a reference to SUPPORTS_NSS_OFFLOAD or
-          # BSS_CHANGED_NSS_*, it is half of that other stack and will not
-          # build here.
-          MP=$P/openwrt/tree/package/kernel/mac80211/patches/subsys
-          ls $MP/401-*.patch >/dev/null 2>&1 ||
-            { echo "::error::the mac80211 mesh path hooks (401) are missing"; exit 1; }
-          ls $MP/402-*.patch >/dev/null 2>&1 ||
-            { echo "::error::the mesh path flush on restart (402) is missing"; exit 1; }
-          grep -q 'config_mesh_offload_path' $MP/401-*.patch ||
-            { echo "::error::401 no longer adds the config_mesh_offload_path callback"; exit 1; }
-          if grep -qE 'SUPPORTS_NSS_OFFLOAD|BSS_CHANGED_NSS_|ieee80211_nss_bss_info_change_notify' \
-                     $MP/401-*.patch; then
-            echo "::error::401 now references the vendor mac80211 offload stack; it is meant to stand alone"
-            exit 1
-          fi
-          echo "  ok   the mesh path hooks are self-contained"
-
-          # The driver half of the mesh work, and the one mac80211 fill-in it needs.
-          ls $MP/403-*.patch >/dev/null 2>&1 ||
-            { echo "::error::the mesh config defaults at start_mesh (403) are missing"; exit 1; }
-          grep -q 'nss_offld_mesh_forward_enabled' $MP/403-*.patch ||
-            { echo "::error::403 no longer fills in the mesh offload knobs at start_mesh"; exit 1; }
-
-          AP=$P/openwrt/tree/package/kernel/mac80211/patches/ath11k
-          ls $AP/998-*.patch >/dev/null 2>&1 ||
-            { echo "::error::the ath11k mesh offload (998) is missing"; exit 1; }
-          for sym in nss_wifi_meshmgr_if_create_sync \
-                     nss_wifi_meshmgr_assoc_link_vap_sync \
-                     nss_wifi_meshmgr_mesh_path_add \
-                     ath11k_nss_mesh_config_path; do
-            grep -q "$sym" $AP/998-*.patch ||
-              { echo "::error::998 lost $sym"; exit 1; }
-          done
-
-          # The manager is a qca-nss-clients header, so NSS_CFLAGS has to name
-          # that staging directory as well as qca-nss-drv's, and ath11k has to
-          # depend on the module or the header is not there when it compiles.
-          grep -q 'usr/include/qca-nss-clients' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
-            { echo "::error::NSS_CFLAGS no longer adds the qca-nss-clients headers"; exit 1; }
-          grep -q 'kmod-qca-nss-drv-wifi-meshmgr' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
-            { echo "::error::ath11k no longer depends on the mesh manager module"; exit 1; }
-          grep -q 'CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr=y' $P/config/*.config ||
-            { echo "::error::the mesh manager module is no longer selected"; exit 1; }
-          # 401/403/998 are all inside #ifdef CPTCFG_MAC80211_MESH, and that
-          # symbol only exists when CONFIG_PACKAGE_MAC80211_MESH is on.  It
-          # defaults to y, but a default is not a promise: without this line a
-          # build can go green with every mesh hook compiled out.
-          for c in $P/config/*.config; do
-            grep -qx 'CONFIG_PACKAGE_MAC80211_MESH=y' "$c" ||
-              { echo "::error::$c does not pin CONFIG_PACKAGE_MAC80211_MESH=y, so the mesh hooks compile out"; exit 1; }
-          done
-          echo "  ok   the mesh offload is wired to the manager"
-
-          # 998 alone was measured not to forward, and each part of that is one
-          # thing 999 had to add: the vdev was told it was an AP and never that
-          # it was a mesh link, its frames went to the link vdev rather than
-          # to the manager's encapsulation interface, and the 802.11-to-802.3
-          # conversion read the MSDU's addresses out of addr1/addr2, which for
-          # a resolved mesh path are the next hop and this node.  Assert the
-          # pieces, not the file's existence.
-          #
-          # The opmode is not one of them, and must not become one again:
-          # ath11k has no mesh vdev type, mac.c gives a mesh point
-          # WMI_VDEV_TYPE_AP plus WMI_VDEV_SUBTYPE_MESH_11S, so opmode was
-          # already AP.  A case for a WMI_VDEV_TYPE_MESH_POINT does not
-          # compile - there is no such constant - so naming symbols that
-          # exist is the point of this list.
-          ls $AP/999-*.patch >/dev/null 2>&1 ||
-            { echo "::error::999 (the mesh vdev wire-up) is missing"; exit 1; }
-          for sym in mesh_mode_en vap_ext_mode \
-                     nss_wifi_meshmgr_tx_buf MESH_FLAGS_AE_A5_A6; do
-            grep -q "$sym" $AP/999-*.patch ||
-              { echo "::error::999 lost $sym"; exit 1; }
-          done
-          if grep -q 'WMI_VDEV_TYPE_MESH_POINT' $AP/999-*.patch; then
-            echo "::error::999 is back to inventing a mesh vdev type"
-            exit 1
-          fi
-          echo "  ok   the mesh vdev is configured and fed as a mesh link"
-
-          [ "$missing" = 0 ] || {
-            echo "--- CONFIG_PACKAGE_wpad* as it stands ---"
-            grep -E '^CONFIG_PACKAGE_wpad' .config || echo "  (none)"
-            echo "config seed did not survive defconfig"; exit 1; }
-
-      # musl lists a single URL and gets no mirror from projectsmirrors.json,
-      # which only rewrites URLs carrying an @PROJECT marker (busybox has one,
-      # musl does not).  download.pl does append the OpenWrt source server as a
-      # last resort for every file, so musl is not unreachable by construction -
-      # but on 2026-12-07 that host served 5-10 KB/s while sources.buildroot.net
-      # served the same file at 490 KB/s.  Across the whole dl/ set that is the
-      # difference between minutes and hours, and it fails without ever failing.
-      #
-      # So the two files that gate the toolchain are fetched from an independent
-      # host first.  curl is used rather than download.pl because --max-time is
-      # the only thing in this chain that actually gives up, and the result is
-      # verified against the PKG_HASH read from the tree - a wrong tarball is
-      # worse than no tarball, since it silently becomes a different libc.
-      #
-      # Every failure is a warning, not an error: the normal download path runs
-      # next and may still succeed.
       - name: Pre-seed sources whose upstream is down
         run: |
           set -u
@@ -974,14 +523,6 @@ jobs:
           stage toolchain/musl/common.mk musl || true
           stage package/utils/busybox/Makefile busybox || true
           echo "  dl/: $(ls dl | wc -l) files, $(du -sh dl | cut -f1)"
-
-      # Restored before anything is compiled and saved even when the build
-      # fails: a run that dies in package 400 of 900 still leaves the 399
-      # before it on disk, and those are what make the next attempt cheap.
-      # Keyed on the commit: rebuilding the same tree is an exact hit and saves
-      # nothing new, while a new commit misses on the key and still restores the
-      # most recent cache through the prefix, which is where the bulk of the
-      # objects come from anyway.
       - name: Restore the compiler cache
         id: ccache
         uses: actions/cache/restore@v4
@@ -992,32 +533,6 @@ jobs:
             ccache-${{ env.OPENWRT_REF }}-
 
       - name: Download sources
-        # Bounded on purpose.  download.pl gives curl a 5 s connect timeout and
-        # --retry 3, so an unreachable URL becomes four failures and moves on.
-        # What has no timeout at all is the fallback: a package whose tarball
-        # cannot be fetched is handed to `git clone` by its own Makefile recipe,
-        # and a blocked port there waits forever.  #31's log ends where those
-        # clones start (erofs-utils, gnulib over git://, make-ext4fs, ninja) and
-        # then prints nothing for 58 minutes until the job is cancelled.
-        #
-        # The cap is 10 min, not 25.  A healthy night needs 2.5 min (#30 got
-        # through in 153 s), and when the mirror collapses no amount of waiting
-        # helps: #38 measured sources.openwrt.org at 4 KB/s against 313 KB/s on
-        # sources.buildroot.net, sat out the full 25 min, and still entered the
-        # build with 22 targets missing.  Every tarball the build then wanted
-        # came back at the same 4 KB/s, which is how 73 min of compile became
-        # 191.  Waiting longer buys nothing -- the build refetches per package
-        # anyway -- so the ten minutes here are already a courtesy.
-        #
-        # tee, not a redirect: with the output going only to a file the step
-        # shows nothing at all while it runs, which is indistinguishable from a
-        # hang, and a cancelled run takes that file with it.  tee keeps the log
-        # for the summary below and still streams the live tail to the UI.
-        #
-        # This step stays green when it comes up short: failing here would skip
-        # the build that has to try anyway.  The shortfall is written to the job
-        # summary instead, so a green check is read as "the step returned", not
-        # as "every tarball is in dl/".
         run: |
           cd openwrt
           mkdir -p dl
@@ -1056,7 +571,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           # a zero-length download is a silent poison pill later in the build
           find dl -size -1024c -type f -print -delete || true
-
       - name: Build
         run: |
           cd openwrt
@@ -1087,28 +601,15 @@ jobs:
             echo "::error::build failed; the compiler error is above, full log in build.log"
             exit 1
           fi
-
-      # always(): the interesting case is a build that failed half way, and
-      # that is exactly when the cache is worth keeping.  Uploading several
-      # gigabytes is also the one thing here that must never turn a green
-      # build red, hence continue-on-error.
-      # Cheap, and the only way to tell whether the cache is actually paying
-      # for itself: a hit rate near zero means the next run should drop it.
       - name: Report the compiler cache stats
-        if: always()
-        continue-on-error: true
-        run: CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s
-
+        run: |
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s
       - name: Save the compiler cache
-        if: always() && steps.ccache.outputs.cache-hit != 'true'
-        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: openwrt/.ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
-
       - name: Collect build metadata
-        if: success()
         run: |
           cd openwrt
           {
@@ -1119,14 +620,11 @@ jobs:
             echo "fullcone_commit=${FULLCONE_COMMIT:-none}"
             echo "easytier_commit=${EASYTIER_COMMIT:-none}"
             echo "easytier_version=${EASYTIER_VER:-none}"
-            echo "devices=$DEVICES"
             echo "tag=build-${DATE:-unknown}"
             echo "date=$(date -u '+%Y-%m-%d %H:%M UTC')"
           } | tee "$GITHUB_WORKSPACE/build-info.txt"
           echo "FIRMWARE=$GITHUB_WORKSPACE/openwrt/bin/targets/qualcommax/ipq50xx" >> "$GITHUB_ENV"
-
       - name: List what was produced
-        if: success()
         run: |
           ls -lh "$FIRMWARE"
           cat "$FIRMWARE"/*.manifest | head -40
@@ -1204,14 +702,7 @@ jobs:
             exit 1
           fi
           echo "easytier: core + cli in, web console out"
-
-      # A string in config-default only proves the seed says so.  Kconfig drops
-      # a symbol it does not know without any diagnostic, so "the seed has it"
-      # and "the kernel has it" are different claims - the RC3000 v3 shipped
-      # without lan1/lan2/lan3 for two builds on exactly that gap.  Check the
-      # object file, then look for the symbols in the linked kernel.
       - name: Verify the switch drivers were compiled
-        if: success()
         run: |
           set -uo pipefail
           # The kernel is unpacked at build_dir/target-<arch>/linux-<target>/linux-<ver>/,
@@ -1274,13 +765,7 @@ jobs:
               exit 1
             fi
           done
-
-      # 400 patch demotes "netdev change notify with incorrect port %d" from
-      # SSDK_ERROR to SSDK_DEBUG.  If it silently fails to apply, every lanX
-      # link flap on the RC3000 v3 logs two ERROR lines from ssdk_dev_event()
-      # while the data plane is perfectly fine - noise that hides real errors.
       - name: Verify the ssdk netdev-change patch applied
-        if: success()
         run: |
           set -uo pipefail
           c=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -type f \
@@ -1307,271 +792,41 @@ jobs:
           if [ -n "$ko" ] && ! grep -aq "outside SSDK" "$ko"; then
             echo "::warning::qca-ssdk.ko has no 'outside SSDK' string, check the build"
           fi
-
-      # The bootloader's web recovery page does not take a .ubi.  It runs
-      # `imgaddr=$fileaddr && source $imgaddr:script` on the upload, so the
-      # payload has to be a FIT carrying its own flashing script; a raw ubinized
-      # image reports success and writes nothing.  See docs/RECOVERY.md.
-      #
-      # PZ-L8 only: the MIBIB layout and the 192.168.10.10 page belong to that
-      # board, and the H3C boards go through the FlyFish-go U-Boot instead.
-      - name: Build the U-Boot recovery image
-        if: success()
-        run: |
-          set -eu
-          # Only PZ-L8 has the MIBIB-based U-Boot web page, so a run that does
-          # not build that board has nothing to do here.  Check the output
-          # rather than DEVICES: this keeps working when the input is blank.
-          shopt -s nullglob
-          ubis=( "$FIRMWARE"/*cmcc_pz-l8-squashfs-factory.ubi )
-          if [ "${#ubis[@]}" -eq 0 ]; then
-            echo "no PZ-L8 factory image in this build (DEVICES=$DEVICES), skipping"
-            exit 0
-          fi
-          UBI=${ubis[0]}
-          BASE=$(basename "$UBI" -squashfs-factory.ubi)
-          MIBIB="$GITHUB_WORKSPACE/pzl8-nss/scripts/pz-l8-116m-mibib.bin"
-
-          # Two variants, see docs/RECOVERY.md:
-          #   -uboot-recovery.fit       writes rootfs only. Correct on the single
-          #                             110M layout (this project's, and nwrt's).
-          #   -uboot-recovery-116m.fit  also writes the 110M partition table first,
-          #                             converting a genuine A/B factory board. The
-          #                             MIBIB is read back and byte-compared before
-          #                             rootfs is touched; still, writing MIBIB can
-          #                             hard-brick on power loss, which is why it is
-          #                             a separate, clearly-named file rather than
-          #                             the default.
-          build_fit() {   # <out.fit> [mibib.bin]
-            # OW first so a build tree's own mkimage wins; the apt ones are the
-            # fallback and work equally well.
-            OW="$GITHUB_WORKSPACE/openwrt" \
-              python3 "$GITHUB_WORKSPACE/pzl8-nss/scripts/mkrecovery.py" "$UBI" "$1" ${2:+"$2"}
-            # The bootloader refuses anything over 32 MiB, so a FIT that grew past
-            # it would be published and then rejected at the one moment it is
-            # needed.  Fail the build instead.
-            SIZE=$(stat -c %s "$1")
-            echo "$(basename "$1"): $SIZE bytes"
-            if [ "$SIZE" -gt 33554432 ]; then
-              echo "::error::$(basename "$1") is $SIZE bytes; U-Boot refuses over 0x2000000"
-              exit 1
-            fi
-          }
-
-          build_fit "$FIRMWARE/$BASE-uboot-recovery.fit"
-          build_fit "$FIRMWARE/$BASE-uboot-recovery-116m.fit" "$MIBIB"
-          ls -lh "$FIRMWARE"/*-uboot-recovery*.fit
-
-      # The repo's profile names say v1/v2/v3, but the boards people actually
-      # hold are silkscreened HW-A/HW-B/HW-C - and the mapping is not in order:
-      #
-      #   repo profile rc3000-v2  ->  rc3000v2-HW-A
-      #   repo profile rc3000-v1  ->  rc3000v1-HW-B
-      #   repo profile rc3000-v3  ->  rc3000v3-HW-C
-      #
-      # The published name carries both numbers, so it stays findable by either
-      # one and nobody has to remember the offset.  Rename the images that way,
-      # and fail if any old name survives or a revision is missing.  Only the
-      # file names change: the profile, the DTS compatible and the sysupgrade
-      # metadata keep v1/v2/v3, and those are what `sysupgrade -n` matches
-      # against, so flashing is unaffected.
-      - name: Rename the H3C images to their hardware revision
-        if: success()
+      - name: Rename the image to its hardware revision
         run: |
           set -eu
           cd "$FIRMWARE"
           shopt -s nullglob
-          for f in *h3c_magic-rc3000-*; do
-            n=$(printf '%s\n' "$f" | sed \
-                  -e 's/-rc3000-v2/-rc3000v2-HW-A/' \
-                  -e 's/-rc3000-v1/-rc3000v1-HW-B/' \
-                  -e 's/-rc3000-v3/-rc3000v3-HW-C/')
+          # The image Makefile names this board -rc3000-v1; the revision it actually is
+          # only shows on the silkscreen (HW-B), so the file name says both.
+          for f in *h3c_magic-rc3000-v1*; do
+            n=$(printf '%s\n' "$f" | sed 's/-rc3000-v1/-rc3000v1-HW-B/')
             [ "$n" = "$f" ] || { echo "  $f -> $n"; mv -f "$f" "$n"; }
           done
-
-          # nullglob is on, so an unmatched glob expands to nothing instead of
-          # staying literal.  Do not pipe those into `ls`: with no arguments ls
-          # lists the whole directory and every check below would pass.  Note
-          # that rc3000v2-HW-A does not match -v[123], so this stays a real
-          # check rather than tripping on the names the rename just created.
-          for f in *h3c_magic-rc3000-v[123]*; do
+          # nullglob is on: an unmatched glob expands to nothing, so this stays a real
+          # check instead of listing the directory and passing.
+          for f in *h3c_magic-rc3000-v1*; do
             echo "::error::old revision name survived the rename: $f"
             exit 1
           done
-          # Require a sysupgrade image only for the revisions this run built.
-          # The list used to be hard-coded to v1/v2/v3, so a run narrowed to one
-          # board failed here after the kernel and the rootfs were already done.
-          missing=
-          for dev in $DEVICES; do
-            case "$dev" in
-              h3c_magic-rc3000-v1) tag=v1-HW-B ;;
-              h3c_magic-rc3000-v2) tag=v2-HW-A ;;
-              h3c_magic-rc3000-v3) tag=v3-HW-C ;;
-              *) continue ;;
-            esac
-            found=
-            for f in *h3c_magic-rc3000$tag-squashfs-sysupgrade.bin; do
-              found=$f
-              break
-            done
-            [ -n "$found" ] || missing="$missing rc3000$tag"
+          found=
+          for f in *rc3000v1-HW-B-squashfs-sysupgrade.bin; do
+            found=$f
+            break
           done
-          if [ -n "$missing" ]; then
-            echo "::error::no sysupgrade image for:$missing"
-            exit 1
-          fi
+          [ -n "$found" ] || { echo "::error::no sysupgrade image for rc3000v1-HW-B"; exit 1; }
           printf '  %s\n' *h3c_magic-rc3000*
 
-      # OpenWrt writes sha256sums over everything in the output directory,
-      # including images this release does not ship (the H3C initramfs among
-      # them) and build metadata nobody downloads.  Rewrite it over the exact
-      # published set, so `sha256sum -c` works against the release page instead
-      # of failing on files that were never attached.
       - name: Rewrite the checksum file
-        if: success()
         run: |
           set -eu
           cd "$FIRMWARE"
           shopt -s nullglob
-          files=( *-squashfs-sysupgrade.bin *-squashfs-factory.ubi \
-                  *-uboot-recovery*.fit )
-          files+=( *cmcc_pz-l8-initramfs-uImage.itb )
-          files+=( *.manifest )
+          files=( *-squashfs-sysupgrade.bin *-squashfs-factory.ubi )
           sha256sum -b "${files[@]}" > sha256sums
           cat sha256sums
 
-      # The image lists only its own repository and the official user-space
-      # feeds, so whatever it cannot get from those has to be published here:
-      # the target's own kmods (already in that directory) and the packages
-      # built from our local feed, which land in bin/packages/<arch>/pzl8 and
-      # are otherwise thrown away - nothing installs them at run time.
-      - name: Stage the package repository
-        if: success()
-        run: |
-          set -eu
-          cd openwrt
-          out="bin/targets/qualcommax/ipq50xx/packages"
-          [ -d "$out" ] || { echo "::error::no package directory at $out"; ls -l bin/targets/qualcommax/ipq50xx || true; exit 1; }
-          shopt -s nullglob
-          local_pkgs=( bin/packages/*/pzl8/*.apk )
-          echo "local feed: ${#local_pkgs[@]} packages"
-          if (( ${#local_pkgs[@]} == 0 )); then
-            echo "::warning::nothing under bin/packages/*/pzl8 - our own feed does not reach the repository"
-            ls bin/packages/*/ || true
-          else
-            cp -f "${local_pkgs[@]}" "$out/"
-          fi
-          make package/index
-          [ -f "$out/packages.adb" ] || { echo "::error::no package index in $out"; exit 1; }
-          compgen -G "$out/kmod-qca-nss-drv-*.apk" >/dev/null \
-            || { echo "::error::kmod-qca-nss-drv missing from the staged repository"; exit 1; }
-          # The =m kmods live in bin/targets/.../packages rather than
-          # bin/packages/<arch>/<feed> because they are target-specific, and
-          # this step copies that whole directory - but nothing has proven
-          # that layout yet on this tree, so sample one from each family.
-          # If any of these is absent the site serves an index that does not
-          # mention them, and `apk add` fails with "no such package" long
-          # after the build went green.
-          for p in kmod-nft-tproxy kmod-inet-diag kmod-fs-nfs kmod-fs-cifs \
-                   kmod-l2tp kmod-nls-utf8; do
-            compgen -G "$out/$p-*.apk" >/dev/null \
-              || { echo "::error::$p is not in the staged repository - the =m kmods are not reaching the site"; exit 1; }
-            echo "  ok   $p"
-          done
-          echo "repository: $(find "$out" -maxdepth 1 -name '*.apk' | wc -l) packages, $(du -sh "$out" | cut -f1)"
-
-      # The package directory existing proves nothing about the image: the file
-      # has to survive into the staged root.  package/install writes the list
-      # from feeds.conf and rootfs_prepare copies files/ over the tree
-      # afterwards, and this is the only place that order is checked.
-      - name: Check the image lists this build's repository
-        if: success()
-        run: |
-          set -eu
-          f=$(find openwrt/build_dir -path '*root-*/etc/apk/repositories.d/distfeeds.list' -print -quit)
-          [ -n "$f" ] || { echo "::error::no distfeeds.list in the staged root"; exit 1; }
-          echo "--- $f"
-          cat "$f"
-          grep -q "/build-$DATE/packages.adb" "$f" \
-            || { echo "::error::the staged root does not list this build's repository"; exit 1; }
-
-      # Contents of the branch: one directory per build with that build's .apk
-      # and its index, plus README and docs so the Pages site keeps the
-      # documentation it had while main was the source.  Rewritten as a single
-      # orphan commit every time: the branch holds binaries, its history is of
-      # no use, and a fresh commit keeps the repository from growing by ~6 MB
-      # per build forever.
-      #
-      # Runs before the release on purpose.  An image whose repository is a
-      # 404 is worse than no release, because apk update then fails on every
-      # boot of that image.
-      - name: Publish the package repository and the site
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          site="$RUNNER_TEMP/gh-pages"
-          rm -rf "$site"
-          mkdir -p "$site"
-          git init -q "$site"
-          cd "$site"
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if git fetch -q --depth=1 origin gh-pages 2>/dev/null; then
-            git checkout -q -b gh-pages FETCH_HEAD
-          else
-            echo "no gh-pages branch yet, starting one"
-            git checkout -q --orphan gh-pages
-          fi
-
-          tag="build-$DATE"
-          mkdir -p "$tag"
-          cp -a "$FIRMWARE/packages/." "$tag/"
-          [ -f "$tag/packages.adb" ] || { echo "::error::$tag has no package index"; exit 1; }
-
-          # README.md would be turned into index.html by jekyll-readme-index and
-          # collide with the page generated from index.md, so it travels under a
-          # name that rule does not touch.
-          cp -f "$GITHUB_WORKSPACE/pzl8-nss/README.md" manual.md
-          cp -f "$GITHUB_WORKSPACE/pzl8-nss/README.en.md" .
-          rm -rf docs
-          cp -r "$GITHUB_WORKSPACE/pzl8-nss/docs" docs
-
-          # No mapfile and no find -printf: this block is also run locally
-          # against a throwaway bare repository, where both differ.
-          builds=$(for d in build-*/; do [ -d "$d" ] && printf '%s\n' "${d%/}"; done \
-            | grep -E '^build-[0-9]{8}_[0-9]{6}$' | sort -r || true)
-          echo "builds on the branch: $(echo $builds)"
-          n=$(printf '%s\n' "$builds" | grep -c . || true)
-          if [ "$n" -gt "$KEEP_PAGES" ]; then
-            printf '%s\n' "$builds" | tail -n +$((KEEP_PAGES + 1)) | while read -r old; do
-              echo "prune $old"
-              rm -rf "./$old"
-            done
-          fi
-
-          python3 "$GITHUB_WORKSPACE/pzl8-nss/scripts/gh-pages.py" \
-            --tag "build-$DATE" \
-            --firmware "$FIRMWARE" \
-            --site . \
-            --out index.md \
-            --pages-base "$PAGES_BASE" \
-            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --openwrt-ref "$OPENWRT_REF" \
-            --openwrt-commit "$(sed -n 's/^openwrt_commit=//p' "$GITHUB_WORKSPACE/build-info.txt")" \
-            --project-commit "$(sed -n 's/^project_commit=//p' "$GITHUB_WORKSPACE/build-info.txt")" \
-            --built-at "$(sed -n 's/^date=//p' "$GITHUB_WORKSPACE/build-info.txt")" \
-            --keep "$KEEP_PAGES"
-
-          git checkout -q --orphan gh-pages-new
-          git add -A
-          git -c user.name=github-actions -c user.email=github-actions@github.com \
-            commit -qm "packages and images, newest $tag ($(du -sh "$tag" | cut -f1))"
-          git push -q --force origin gh-pages-new:gh-pages
-          echo "published: $PAGES_BASE/build-$DATE/packages.adb"
-
       - name: Write the release notes
-        if: success()
         run: |
           cd "$GITHUB_WORKSPACE"
           # The .manifest is staged for the apk repo but is deliberately not
@@ -1659,30 +914,18 @@ jobs:
           echo '```'
           } > release-notes.md
           cat release-notes.md
-
       - name: Upload images
-        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: nss-images_${{ env.DATE }}
           path: |
             ${{ env.FIRMWARE }}/*-squashfs-sysupgrade.bin
             ${{ env.FIRMWARE }}/*-squashfs-factory.ubi
-            ${{ env.FIRMWARE }}/*-uboot-recovery*.fit
-            ${{ env.FIRMWARE }}/*cmcc_pz-l8-initramfs-uImage.itb
             ${{ env.FIRMWARE }}/sha256sums
             build-info.txt
           if-no-files-found: error
-
-      # Every green build of main gets a release, because run artifacts expire
-      # and need a login to fetch.  Pull requests do not, and a manual run can
-      # opt out by unticking make_release.
       - name: Publish release
-        if: >-
-          success() && github.ref == 'refs/heads/main' &&
-          (github.event_name == 'push' ||
-           (github.event_name == 'workflow_dispatch' &&
-            github.event.inputs.make_release == 'true'))
+        if: github.event.inputs.make_release != 'false'
         uses: softprops/action-gh-release@v3.0.3
         with:
           tag_name: build-${{ env.DATE }}
@@ -1692,11 +935,8 @@ jobs:
           files: |
             ${{ env.FIRMWARE }}/*-squashfs-sysupgrade.bin
             ${{ env.FIRMWARE }}/*-squashfs-factory.ubi
-            ${{ env.FIRMWARE }}/*-uboot-recovery*.fit
-            ${{ env.FIRMWARE }}/*cmcc_pz-l8-initramfs-uImage.itb
             ${{ env.FIRMWARE }}/sha256sums
           fail_on_unmatched_files: false
-
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -1706,4 +946,5 @@ jobs:
             openwrt/logs/**
             openwrt/build.log
             openwrt/.config
+
           if-no-files-found: ignore
