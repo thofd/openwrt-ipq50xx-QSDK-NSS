@@ -56,6 +56,14 @@ if [ -n "$rpcd" ]; then
 	if [ -f "$rpcd" ]; then
 		grep -q '/proc/net/arp' "$rpcd" || { echo "::error::rpcd 未读 /proc/net/arp（静态 IP 终端来源）"; bad=1; }
 		grep -q 'neighbors)' "$rpcd" || { echo "::error::rpcd 未实现 neighbors 方法"; bad=1; }
+		# rpcd 只把顶层 JSON 对象转成 ubus 回复，裸数组会让整次调用
+		# INVALID_ARGUMENT；前端 resolveDefault 再把它当成"没有邻居"吞掉，
+		# 静态 IP 有线设备就一个都进不来。
+		grep -q '{"neighbors":\[' "$rpcd" ||
+			{ echo "::error::rpcd 的 neighbors 必须回 {\"neighbors\":[...]}，裸数组 rpcd 不收"; bad=1; }
+		# 前端读 .neighbors，顺带兼容裸数组
+		grep -q 'pzl8Neighbors' "$f" ||
+			{ echo "::error::卡片没有解析 neighbors 的 {\"neighbors\":[...]} 包装"; bad=1; }
 	fi
 fi
 if [ -n "$acl" ]; then

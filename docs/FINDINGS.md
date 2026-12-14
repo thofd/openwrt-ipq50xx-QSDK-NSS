@@ -465,3 +465,30 @@ the repository's pzl8 catalogue is a compiled `.lmo`, so a new msgid would have
 needed msgfmt in the build. `fix/check-memory.sh` dry-runs the patch against the
 feed source, so upstream changing that file fails the build in seconds instead
 of forty minutes in.
+
+### 11.3 Statically addressed wired clients never reached the card
+
+`luci.pzl8` printed the neighbour table as a bare JSON array:
+
+	[ {"ip":"192.168.10.20","mac":"...","dev":"br-lan"}, ... ]
+
+rpcd only accepts a **JSON object** on stdout: `plugin.c` reads the plugin's
+output with `json_tokener_parse_ex` and converts it only when the top-level type
+is `json_type_object`. Anything else returns `UBUS_STATUS_INVALID_ARGUMENT`, so
+the call fails in the transport before ubus ever sees a payload. On the LuCI
+side `L.resolveDefault(callNeighbors(), [])` turned that failure into `[]`, and
+the card - which merges the ARP table for exactly this purpose - quietly showed
+nothing from it. Every device without a DHCP lease, i.e. each statically
+addressed wired client, was missing from the list.
+
+The method now answers `{"neighbors":[...]}` and the card reads `.neighbors`
+(a bare array is still accepted, so an older plugin in a retained config still
+renders). The filters are unchanged: `0x2`/ATF_COM, and entries whose MAC is
+`00:00:00:00:00:00` are skipped because an unresolved neighbour has no address.
+
+Worth remembering: a plugin reply that fails to parse looks exactly like "there
+are no such clients" from the browser. `resolveDefault()` is right for a poll
+that must not break the page, but by the same token it hid a transport bug
+indefinitely - so `fix/check-clients.sh` now asserts both shapes at build time
+instead of trusting the call.
+

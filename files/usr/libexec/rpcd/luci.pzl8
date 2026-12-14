@@ -153,8 +153,16 @@ net_stats() {
 # Flags 0x2 (ATF_COM) means the entry is complete; 0x0 is unresolved (no MAC),
 # so skip it. Skip the header line and any 0.0.0.0 placeholder. The device is
 # returned so the caller can tell LAN neighbours from the WAN side.
+#
+# rpcd only accepts a JSON *object* on stdout: plugin.c parses the reply with
+# json_tokener_parse_ex and hands it back only when the top level is
+# json_type_object. A bare array is valid JSON but not an acceptable reply - the
+# call fails with UBUS_STATUS_INVALID_ARGUMENT before ubus ever sees it, and the
+# card's L.resolveDefault() then turns that into "no neighbours at all". That is
+# why statically addressed wired clients never made it into the list: the ARP
+# table was read, formatted, and thrown away by the transport. So wrap it.
 arp_neighbors() {
-	printf '['
+	printf '{"neighbors":['
 	if [ -r /proc/net/arp ]; then
 		awk '
 			NR == 1 { next }
@@ -169,7 +177,7 @@ arp_neighbors() {
 			}
 		' /proc/net/arp
 	fi
-	printf ']\n'
+	printf ']}\n'
 }
 
 emit_status() {

@@ -20,7 +20,10 @@
  *
  * 数据来源（与原生页面一致，仅新增自有 rpcd 的邻居表读取）：
  *   - luci-rpc.getDHCPLeases：DHCP 客户端，带主机名/IP
- *   - luci.pzl8.neighbors：内核邻居表（/proc/net/arp），含静态 IP 终端
+ *   - luci.pzl8.neighbors：内核邻居表（/proc/net/arp），含静态 IP 终端。
+ *     回的是 {"neighbors":[...]}——rpcd 只接受顶层 JSON 对象，插件早期直接
+ *     打印数组，调用在传输层就被判成 INVALID_ARGUMENT，前端 resolveDefault
+ *     又把它当成"没有邻居"吞掉了
  *   - network.getWifiNetworks + getAssocList：无线客户端，用于标频段/信号
  *   - network.getHostHints：主机名/IP 的补充（静态租约等）
  * 合并规则：DHCP 租约与邻居表并集（都按 MAC 去重）；无线 assoclist 命中的
@@ -50,6 +53,16 @@ function pzl8BandLabel(band) {
 function pzl8Signal(dbm) {
 	var v = parseInt(dbm, 10);
 	return isNaN(v) ? '-' : v + ' dBm';
+}
+
+/* luci.pzl8.neighbors 的回复是 {"neighbors":[...]}，不是裸数组：rpcd 只把
+ * 顶层 JSON 对象转成 ubus 回复，数组会让整次调用失败。这里两种都认，万一
+ * 拿到的是旧脚本（数组）也能显示。 */
+function pzl8Neighbors(res) {
+	if (Array.isArray(res))
+		return res;
+
+	return (res && Array.isArray(res.neighbors)) ? res.neighbors : [];
 }
 
 return baseclass.extend({
@@ -84,7 +97,7 @@ return baseclass.extend({
 					assoc: assoc,
 					leases: data[2] || [],
 					hosts: data[3] || null,
-					neighbors: data[4] || []
+					neighbors: pzl8Neighbors(data[4])
 				};
 			});
 		});
