@@ -55,28 +55,57 @@ function pzl8Signal(dbm) {
 return baseclass.extend({
 	title: '在线客户端',
 
+	/* 所有异步读取都在 load() 里做完。概览页拿到 load() 的结果后调用
+	 * render()，再把 render() 的返回值原样 dom.content() 进容器——它不会
+	 * 等一个 Promise。以前 render() 返回 Promise.all(...)，卡片里显示的就
+	 * 是那句 "[object Promise]" 本身，表格从来没有出现过。
+	 * 因此 assoclist 这类需要等待的调用上移到这里，render() 保持纯同步。 */
 	load: function() {
 		return Promise.all([
-			L.hasSystemFeature('wifi') ? L.resolveDefault(uci.load('wireless')) : L.resolveDefault(),
+			L.hasSystemFeature('wifi') ? L.resolveDefault(uci.load('wireless')) : null,
 			network.getWifiNetworks(),
 			L.resolveDefault(callDHCPLeases(), []),
 			network.getHostHints(),
 			L.resolveDefault(callNeighbors(), [])
-		]);
+		]).then(function(data) {
+			var wifiNets = data[1] || [];
+
+			/* 每个 SSID 一份关联表，顺序与 wifiNets 一一对应。 */
+			return Promise.all(wifiNets.map(function(net) {
+				if (typeof net.getAssocList != 'function')
+					return [];
+
+				return L.resolveDefault(net.getAssocList(), []).then(function(list) {
+					return list || [];
+				});
+			})).then(function(assoc) {
+				return {
+					wifiNets: wifiNets,
+					assoc: assoc,
+					leases: data[2] || [],
+					hosts: data[3] || null,
+					neighbors: data[4] || []
+				};
+			});
+		});
 	},
 
 	render: function(data) {
-		var wifiNets = data[1] || [];
-		var leases = data[2] || [];
-		var hosts = data[3];
-		var neighbors = data[4] || [];
+		if (!data)
+			return null;
+
+		var wifiNets = data.wifiNets || [],
+		    assoc = data.assoc || [],
+		    leases = data.leases || [],
+		    hosts = data.hosts,
+		    neighbors = data.neighbors || [];
 
 		/* sid -> band 的静态映射，构建一次，poll 时复用（UCI 在会话内不变）。 */
 		if (!this.bandBySid) {
 			var map = {};
 			for (var s = 0; s < wifiNets.length; s++) {
-				var net = wifiNets[s];
-				var sid = net.sid;
+				var wnet = wifiNets[s];
+				var sid = wnet.sid;
 				var device = uci.get('wireless', sid, 'device');
 				var band = device ? uci.get('wireless', device, 'band') : null;
 
@@ -88,8 +117,8 @@ return baseclass.extend({
 				}
 
 				/* 回退 2：再看 ifname（wlan0/wlan1）。 */
-				if (!band && net.getIfname) {
-					var ifname = net.getIfname() || '';
+				if (!band && wnet.getIfname) {
+					var ifname = wnet.getIfname() || '';
 					if (/^(wlan|ath)1/.test(ifname))
 						band = '5g';
 					else if (/^(wlan|ath)0/.test(ifname))
@@ -103,121 +132,116 @@ return baseclass.extend({
 
 		/* 先收集无线 assoclist：按 MAC 去重，频段取并集。 */
 		var byMac = {};
-		var tasks = [];
 
 		for (var i = 0; i < wifiNets.length; i++) {
-			(function(net, self) {
-				tasks.push(L.resolveDefault(net.getAssocList(), []).then(function(list) {
-					var band = self.bandBySid[net.sid];
-					var ssid = (net.getActiveSSID && net.getActiveSSID()) || net.get('ssid') || '?';
-					for (var k = 0; k < list.length; k++) {
-						var st = list[k];
-						if (!st || !st.mac)
-							continue;
-						var mac = String(st.mac).toUpperCase();
-						if (!byMac[mac])
-							byMac[mac] = { mac: mac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
-						if (band)
-							byMac[mac].bands[band] = true;
-						byMac[mac].ssids[ssid] = true;
-						if (byMac[mac].signal == null && st.signal != null)
-							byMac[mac].signal = st.signal;
-					}
-				}));
-			})(wifiNets[i], this);
+			var net = wifiNets[i],
+			    list = assoc[i] || [],
+			    band = this.bandBySid[net.sid],
+			    ssid = (net.getActiveSSID && net.getActiveSSID()) || net.get('ssid') || '?';
+
+			for (var k = 0; k < list.length; k++) {
+				var st = list[k];
+				if (!st || !st.mac)
+					continue;
+				var mac = String(st.mac).toUpperCase();
+				if (!byMac[mac])
+					byMac[mac] = { mac: mac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
+				if (band)
+					byMac[mac].bands[band] = true;
+				byMac[mac].ssids[ssid] = true;
+				if (byMac[mac].signal == null && st.signal != null)
+					byMac[mac].signal = st.signal;
+			}
 		}
 
-		return Promise.all(tasks).then(L.bind(function() {
-			/* 再合并 DHCP 租约：命中的补主机名/IP，未命中的标为有线客户端。 */
-			for (var d = 0; d < leases.length; d++) {
-				var lease = leases[d] || {};
-				var mac = String(lease.macaddr || '').toUpperCase();
-				if (!mac)
-					continue;
-				if (!byMac[mac]) {
-					byMac[mac] = { mac: mac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
-				}
-				if (!byMac[mac].name && lease.hostname)
-					byMac[mac].name = lease.hostname;
-				if (!byMac[mac].ip && lease.ipaddr)
-					byMac[mac].ip = lease.ipaddr;
-			}
+		/* 再合并 DHCP 租约：命中的补主机名/IP，未命中的标为有线客户端。 */
+		for (var d = 0; d < leases.length; d++) {
+			var lease = leases[d] || {};
+			var lmac = String(lease.macaddr || '').toUpperCase();
+			if (!lmac)
+				continue;
+			if (!byMac[lmac])
+				byMac[lmac] = { mac: lmac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
+			if (!byMac[lmac].name && lease.hostname)
+				byMac[lmac].name = lease.hostname;
+			if (!byMac[lmac].ip && lease.ipaddr)
+				byMac[lmac].ip = lease.ipaddr;
+		}
 
-			/* 再合并内核邻居表：静态 IP 终端不会出现在 DHCP 租约里，但一定在
-			 * ARP/邻居表中有 IP<->MAC。已在表里的只补 IP；新 MAC 直接按有线
-			 * 客户端加入（无频段、无信号，稍后按"有线"显示）。 */
-			for (var n = 0; n < neighbors.length; n++) {
-				var nb = neighbors[n] || {};
-				var nmac = String(nb.mac || '').toUpperCase();
-				if (!nmac)
-					continue;
-				if (!byMac[nmac])
-					byMac[nmac] = { mac: nmac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
-				if (!byMac[nmac].ip && nb.ip)
-					byMac[nmac].ip = nb.ip;
-			}
+		/* 再合并内核邻居表：静态 IP 终端不会出现在 DHCP 租约里，但一定在
+		 * ARP/邻居表中有 IP<->MAC。已在表里的只补 IP；新 MAC 直接按有线
+		 * 客户端加入（无频段、无信号，稍后按"有线"显示）。 */
+		for (var n = 0; n < neighbors.length; n++) {
+			var nb = neighbors[n] || {};
+			var nmac = String(nb.mac || '').toUpperCase();
+			if (!nmac)
+				continue;
+			if (!byMac[nmac])
+				byMac[nmac] = { mac: nmac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
+			if (!byMac[nmac].ip && nb.ip)
+				byMac[nmac].ip = nb.ip;
+		}
 
-			var rows = [];
-			for (var mac in byMac) {
-				var c = byMac[mac];
+		var rows = [];
+		for (var cliMac in byMac) {
+			var c = byMac[cliMac];
 
-				/* host hints 作为主机名/IP 的最后补充。 */
-				if (!c.name && hosts)
-					c.name = hosts.getHostnameByMACAddr(mac);
-				if (!c.ip && hosts)
-					c.ip = hosts.getIPAddrByMACAddr(mac);
+			/* host hints 作为主机名/IP 的最后补充。 */
+			if (!c.name && hosts)
+				c.name = hosts.getHostnameByMACAddr(cliMac);
+			if (!c.ip && hosts)
+				c.ip = hosts.getIPAddrByMACAddr(cliMac);
 
-				var bandKeys = Object.keys(c.bands);
-				var isWireless = bandKeys.length > 0;
-				var bands = isWireless
-					? bandKeys.sort().map(pzl8BandLabel).join(' + ')
-					: pzl8BandLabel('wired');
-				var ssids = isWireless
-					? (Object.keys(c.ssids).join(', ') || '-')
-					: '-';
+			var bandKeys = Object.keys(c.bands);
+			var isWireless = bandKeys.length > 0;
+			var bands = isWireless
+				? bandKeys.sort().map(pzl8BandLabel).join(' + ')
+				: pzl8BandLabel('wired');
+			var ssids = isWireless
+				? (Object.keys(c.ssids).join(', ') || '-')
+				: '-';
 
-				rows.push([
-					c.name || c.ip || mac,
-					c.ip || '-',
-					mac,
-					bands,
-					isWireless ? pzl8Signal(c.signal) : '-',
-					ssids
-				]);
-			}
-
-			var bandOrder = { '2.4G': 0, '5G': 1, '6G': 2, '60G': 3, '有线': 4 };
-			rows.sort(function(a, b) {
-				var ba = bandOrder[a[3]] == null ? 99 : bandOrder[a[3]];
-				var bb = bandOrder[b[3]] == null ? 99 : bandOrder[b[3]];
-				return (ba - bb) || String(a[0]).localeCompare(String(b[0]));
-			});
-
-			var table = E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr table-titles' }, [
-					E('th', { 'class': 'th' }, '主机'),
-					E('th', { 'class': 'th' }, 'IPv4 地址'),
-					E('th', { 'class': 'th hide-xs' }, 'MAC 地址'),
-					E('th', { 'class': 'th' }, '频段'),
-					E('th', { 'class': 'th' }, '信号'),
-					E('th', { 'class': 'th hide-xs' }, 'SSID')
-				])
+			rows.push([
+				c.name || c.ip || cliMac,
+				c.ip || '-',
+				cliMac,
+				bands,
+				isWireless ? pzl8Signal(c.signal) : '-',
+				ssids
 			]);
+		}
 
-			for (var r = 0; r < rows.length; r++) {
-				var cells = [];
-				for (var cidx = 0; cidx < rows[r].length; cidx++)
-					cells.push(E('td', { 'class': 'td' }, [ rows[r][cidx] ]));
-				table.appendChild(E('tr', { 'class': 'tr' }, cells));
-			}
+		var bandOrder = { '2.4G': 0, '5G': 1, '6G': 2, '60G': 3, '有线': 4 };
+		rows.sort(function(a, b) {
+			var ba = bandOrder[a[3]] == null ? 99 : bandOrder[a[3]];
+			var bb = bandOrder[b[3]] == null ? 99 : bandOrder[b[3]];
+			return (ba - bb) || String(a[0]).localeCompare(String(b[0]));
+		});
 
-			if (!rows.length)
-				return E('p', {}, E('em', {}, '当前没有在线客户端'));
+		var table = E('table', { 'class': 'table' }, [
+			E('tr', { 'class': 'tr table-titles' }, [
+				E('th', { 'class': 'th' }, '主机'),
+				E('th', { 'class': 'th' }, 'IPv4 地址'),
+				E('th', { 'class': 'th hide-xs' }, 'MAC 地址'),
+				E('th', { 'class': 'th' }, '频段'),
+				E('th', { 'class': 'th' }, '信号'),
+				E('th', { 'class': 'th hide-xs' }, 'SSID')
+			])
+		]);
 
-			return E('div', {}, [
-				table,
-				E('p', {}, E('em', {}, '含 DHCP、静态 IP 与无线客户端：频段取自固定的 wifi-iface → radio → band 映射，phy 编号交换时仍然准确；未命中无线关联的（含静态 IP 终端）标为"有线"。'))
-			]);
-		}, this));
+		for (var r = 0; r < rows.length; r++) {
+			var cells = [];
+			for (var cidx = 0; cidx < rows[r].length; cidx++)
+				cells.push(E('td', { 'class': 'td' }, [ rows[r][cidx] ]));
+			table.appendChild(E('tr', { 'class': 'tr' }, cells));
+		}
+
+		if (!rows.length)
+			return E('p', {}, E('em', {}, '当前没有在线客户端'));
+
+		return E('div', {}, [
+			table,
+			E('p', {}, E('em', {}, '含 DHCP、静态 IP 与无线客户端：频段取自固定的 wifi-iface → radio → band 映射，phy 编号交换时仍然准确；未命中无线关联的（含静态 IP 终端）标为"有线"。'))
+		]);
 	}
 });

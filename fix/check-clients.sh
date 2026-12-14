@@ -66,4 +66,14 @@ if [ -n "$acl" ]; then
 fi
 
 [ "$bad" -eq 0 ] || exit 1
+
+# render() 必须是同步的。概览页只 await load()，render() 的返回值被 dom.content()
+# 原样塞进 DOM；返回 Promise 的话卡片里就只有一句 "[object Promise]"，
+# 表格一次也不会出现——这正是修改前那张空白的成因。
+if sed -n '/^[[:space:]]*render: function/,$p' "$f" | grep -q "Promise"; then
+	echo "::error::render() 里出现了 Promise：概览页不会等它，卡片会显示 [object Promise]"
+	exit 1
+fi
+
 echo "  在线客户端卡片校验通过：UCI 静态频段映射 + DHCP + 邻居表静态 IP + assoclist + host hints"
+echo "  render() 同步，异步数据都在 load() 里取"
