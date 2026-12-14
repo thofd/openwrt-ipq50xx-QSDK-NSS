@@ -94,6 +94,11 @@ jobs:
           bash "$GITHUB_WORKSPACE/pzl8-nss/fix/check-clients.sh"          "$GITHUB_WORKSPACE/pzl8-nss/files/www/luci-static/resources/view/status/include/12_pzl8_clients.js" \
               "$GITHUB_WORKSPACE/pzl8-nss/files/usr/libexec/rpcd/luci.pzl8" \
               "$GITHUB_WORKSPACE/pzl8-nss/files/usr/share/rpcd/acl.d/luci-pzl8.json"
+
+          # 概览页的内存卡片：交换区必须按"已用"画。上游画的是空闲占比，
+          # 而 zram 上一块没写过的交换区会显示成 100 % 满条，看着像已经用光。
+          # 改动只存在于 openwrt/feeds/... 的补丁里，这里确认它真的打上了。
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/check-memory.sh"           "$GITHUB_WORKSPACE/openwrt"
       - name: 添加 SONiC fullcone NAT
         env:
           FULLCONE_REPO: https://github.com/mufeng05/openwrt-sonic-fullcone

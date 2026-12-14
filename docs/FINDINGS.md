@@ -424,3 +424,44 @@ present in ECM's database — accelerated, not falling back.
   present, and ath11k pulls it in at boot whatever the flag says, so `start`
   quietly does nothing but re-apply the pbuf tuning. Remove `/etc/nss-disabled`
   *and* `/etc/nss-boot-pending`, then reboot.
+
+## 11. Two defects on the overview page
+
+Both were visible on a stock image under Status -> Overview, and neither has
+anything to do with NSS: the first was in our own card, the second in upstream's
+memory card. Found by reading the sources, not by instrumenting the box.
+
+### 11.1 在线客户端 rendered as `[object Promise]`
+
+`12_pzl8_clients.js` did its assoclist lookups inside `render()` and returned
+`Promise.all(...).then(...)`. The status page is not written for that. In
+`view/status/index.js` it calls
+
+	content = includes[i].render(results ? results[i] : null);
+	...
+	dom.content(containers[i], content);
+
+and `dom.content()` appends whatever it is handed. A Promise has no children, so
+it ends up in the DOM as the text `[object Promise]` — the card body was
+literally that string, and the table never appeared.
+
+Only `load()` may be asynchronous; the page awaits its result and passes it to
+`render()`. The assoclist calls moved there, and `render()` now returns nodes.
+
+### 11.2 The swap bar drawn as free
+
+Upstream's `20_memory.js` labels its swap row "Swap free" and feeds the bar
+`swap.free / swap.total`, so the bar fills up as the swap *empties*. Every other
+row of that table (Total Available, Used, Buffered, Cached) reads as usage. The
+swap here is zram at half of MemTotal — 85 MiB of 173 MB — and nothing ever
+writes to it, so the card showed a completely full bar next to
+"85.00 MiB / 85.00 MiB (100%)" and the word 空闲: it read as "swap exhausted",
+the exact opposite of the state.
+
+`openwrt/feeds/luci/modules/luci-mod-status/patches/002-luci-status-draw-swap-as-used.patch`
+draws used/total instead, so an idle swap is 0 % and an empty bar. The label
+becomes "SWAP", for which luci-base already carries a translation (交换分区) —
+the repository's pzl8 catalogue is a compiled `.lmo`, so a new msgid would have
+needed msgfmt in the build. `fix/check-memory.sh` dry-runs the patch against the
+feed source, so upstream changing that file fails the build in seconds instead
+of forty minutes in.

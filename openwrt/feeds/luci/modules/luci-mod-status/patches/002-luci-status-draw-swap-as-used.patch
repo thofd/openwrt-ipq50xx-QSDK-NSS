@@ -1,0 +1,45 @@
+luci-mod-status: draw swap as used, not as free
+
+The overview memory card labels its swap row "Swap free" and feeds the bar
+free/total, so the bar fills up as the swap *empties*. Every other row of that
+table - Total Available, Used, Buffered, Cached - reads as "how much of it is
+in use", so a full bar in the last row reads as a full swap.
+
+On this board the swap is zram (kmod-zram + zram-swap in config/*.config),
+sized at half of MemTotal: 85 MiB of 173 MB here. Nothing ever writes to it,
+so the card came up with a completely full bar and
+"85.00 MiB / 85.00 MiB (100%)" next to the word for "free" - which reads as
+"swap exhausted", the opposite of the truth.
+
+Draw used/total instead: untouched swap is 0 % and an empty bar, and the row
+means what the rest of the card means. The label becomes "SWAP", for which
+luci-base already ships a translation (交换分区), so this needs no
+new catalogue entry - the repository's pzl8.zh-cn.lmo is compiled elsewhere.
+A row with swap.total = 0 stays hidden, as before.
+
+--- a/htdocs/luci-static/resources/view/status/include/20_memory.js
++++ b/htdocs/luci-static/resources/view/status/include/20_memory.js
+@@ -42,8 +42,21 @@
+ 		if (mem.cached)
+ 			fields.push(_('Cached'), mem.cached, mem.total);
+ 
+-		if (swap.total > 0)
+-			fields.push(_('Swap free'), swap.free, swap.total);
++		/* 上游画的是"空闲交换区"+ free/total。这张表里其它每一行的进度条读的
++		 * 都是"占了多少"，于是 zram 上一块从没写过的交换区（本机 MemTotal
++		 * 173 MB，zram-swap 取一半，85 MiB）显示成一条塞满的条和
++		 * "85.00 MiB / 85.00 MiB (100%)"，紧挨着"空闲"两个字——看着像交换区
++		 * 被占满了，实际一个字节都没用。
++		 *
++		 * 按"已用"画：没写过时是 0 %、空条，和其它行同一个口径。标签用 LuCI
++		 * 目录里已有的 msgid "SWAP"（中文"交换分区"），不必为这一个词另建翻译
++		 * 目录。总量为 0 时整行仍然不显示。
++		 */
++		if (swap.total > 0) {
++			var swapUsed = swap.total - (swap.free || 0);
++
++			fields.push(_('SWAP'), (swapUsed > 0) ? swapUsed : 0, swap.total);
++		}
+ 
+ 		var table = E('table', { 'class': 'table' });
+ 
