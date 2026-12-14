@@ -239,9 +239,6 @@ return baseclass.extend({
 		if (!rows.length)
 			return E('p', {}, E('em', {}, '当前没有在线客户端'));
 
-		return E('div', {}, [
-			table,
-			E('p', {}, E('em', {}, '含 DHCP、静态 IP 与无线客户端：频段取自固定的 wifi-iface → radio → band 映射，phy 编号交换时仍然准确；未命中无线关联的（含静态 IP 终端）标为"有线"。'))
-		]);
+		return table;
 	}
 });
