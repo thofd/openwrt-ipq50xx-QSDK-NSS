@@ -3,7 +3,7 @@
 		"description": "Grant access to the PZ-L8 hardware readouts",
 		"read": {
 			"ubus": {
-				"luci.pzl8": [ "status" ]
+				"luci.pzl8": [ "status", "neighbors" ]
 			}
 		}
 	}

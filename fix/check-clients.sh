@@ -1,16 +1,17 @@
 #!/bin/sh
 # 用法: fix/check-clients.sh <files/www/.../include/12_pzl8_clients.js>
 #
-# 守住"在线客户端"卡片的三件事：
+# 守住"在线客户端"卡片的四件事：
 #   1. 频段判定必须走 UCI 静态映射（uci.get wifi-iface.device -> wifi-device.band），
 #      不能退回按 ubus radio / phy 名分组——那正是 phy 交换时"5G 显示 2.4G"的根因。
-#   2. 必须汇总 DHCP 租约（全部有线 + 无线客户端）+ assoclist（标频段/信号）
+#   2. 必须汇总 DHCP 租约 + 邻居表（静态 IP 终端）+ assoclist（标频段/信号）
 #      + host hints（主机名/IP 补充）。
-#   3. 未命中无线关联的客户端必须标为"有线"。
+#   3. 未命中无线关联的客户端（含静态 IP 终端）必须标为"有线"。
+#   4. 必须调用自有 rpcd 的 luci.pzl8.neighbors 读内核邻居表。
 # 只检查源码结构，不打印任何客户端数据。
 set -eu
 
-f=${1:?用法: fix/check-clients.sh <12_pzl8_clients.js>}
+f=${1:?用法: fix/check-clients.sh <12_pzl8_clients.js> [luci.pzl8 rpcd 脚本] [ACL json]}
 [ -f "$f" ] || { echo "::error::找不到在线客户端卡片：$f"; exit 1; }
 
 bad=0
@@ -23,9 +24,11 @@ check_has() {
 check_has "uci.get('wireless', sid, 'device')" "读取 wifi-iface 的 device"
 check_has "uci.get('wireless', device, 'band')" "读取 wifi-device 的 band"
 
-# 在线数据来源：DHCP 租约（全部有线+无线）+ assoclist（频段/信号）+ host hints（主机名/IP）
-check_has "getDHCPLeases" "获取全部 DHCP 客户端租约（含有线）"
+# 在线数据来源：DHCP 租约 + 邻居表（静态 IP）+ assoclist（频段/信号）+ host hints
+check_has "getDHCPLeases" "获取 DHCP 客户端租约"
 check_has "macaddr" "读取租约的 MAC 地址"
+check_has "callNeighbors" "调用邻居表 rpcd 方法（静态 IP 终端）"
+check_has "method: 'neighbors'" "邻居表方法名"
 check_has "getWifiNetworks" "获取 wifi 网络列表"
 check_has "getAssocList" "获取各 SSID 的无线关联客户端"
 check_has "getHostHints" "获取主机名/IP 补充"
@@ -45,5 +48,22 @@ case "$name" in
 	*) echo "::error::文件名 $name 排序不在 10-14 之间，概览页加载顺序可能不对"; bad=1 ;;
 esac
 
+# 静态 IP 终端靠自有 rpcd 的邻居表方法；若传入路径则校验其实现与 ACL。
+rpcd=${2:-}
+acl=${3:-}
+if [ -n "$rpcd" ]; then
+	[ -f "$rpcd" ] || { echo "::error::找不到 rpcd 脚本：$rpcd"; bad=1; }
+	if [ -f "$rpcd" ]; then
+		grep -q '/proc/net/arp' "$rpcd" || { echo "::error::rpcd 未读 /proc/net/arp（静态 IP 终端来源）"; bad=1; }
+		grep -q 'neighbors)' "$rpcd" || { echo "::error::rpcd 未实现 neighbors 方法"; bad=1; }
+	fi
+fi
+if [ -n "$acl" ]; then
+	[ -f "$acl" ] || { echo "::error::找不到 ACL：$acl"; bad=1; }
+	if [ -f "$acl" ]; then
+		grep -q 'neighbors' "$acl" || { echo "::error::ACL 未放行 neighbors 方法，前端会调用失败"; bad=1; }
+	fi
+fi
+
 [ "$bad" -eq 0 ] || exit 1
-echo "  在线客户端卡片校验通过：UCI 静态频段映射 + DHCP 全部客户端 + assoclist + host hints"
+echo "  在线客户端卡片校验通过：UCI 静态频段映射 + DHCP + 邻居表静态 IP + assoclist + host hints"

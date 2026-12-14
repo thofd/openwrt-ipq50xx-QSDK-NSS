@@ -18,19 +18,24 @@
  * SID（default_radio0 / default_radio1）是配置文件里的固定名字，跟 phy 顺序
  * 无关；即便 ubus 的 radio/phy 被交换，映射依旧稳定。回退路径才看 ifname。
  *
- * 数据来源（与原生页面一致，不增加权限）：
- *   - luci-rpc.getDHCPLeases：全部 DHCP 客户端，有线 + 无线，带主机名/IP
+ * 数据来源（与原生页面一致，仅新增自有 rpcd 的邻居表读取）：
+ *   - luci-rpc.getDHCPLeases：DHCP 客户端，带主机名/IP
+ *   - luci.pzl8.neighbors：内核邻居表（/proc/net/arp），含静态 IP 终端
  *   - network.getWifiNetworks + getAssocList：无线客户端，用于标频段/信号
  *   - network.getHostHints：主机名/IP 的补充（静态租约等）
- * 合并规则：以 DHCP 租约为基础；无线 assoclist 命中的标 2.4G/5G 并补信号，
- * 只在 assoclist 里出现的（静态 IP 无线客户端）也加进来，纯 DHCP 未命中
- * 无线的标为"有线"。
+ * 合并规则：DHCP 租约与邻居表并集（都按 MAC 去重）；无线 assoclist 命中的
+ * 标 2.4G/5G 并补信号，未命中无线关联的（含静态 IP 终端）标为"有线"。
  */
 
 var callDHCPLeases = rpc.declare({
 	object: 'luci-rpc',
 	method: 'getDHCPLeases',
 	expect: { '': {} }
+});
+
+var callNeighbors = rpc.declare({
+	object: 'luci.pzl8',
+	method: 'neighbors'
 });
 
 function pzl8BandLabel(band) {
@@ -55,7 +60,8 @@ return baseclass.extend({
 			L.hasSystemFeature('wifi') ? L.resolveDefault(uci.load('wireless')) : L.resolveDefault(),
 			network.getWifiNetworks(),
 			L.resolveDefault(callDHCPLeases(), []),
-			network.getHostHints()
+			network.getHostHints(),
+			L.resolveDefault(callNeighbors(), [])
 		]);
 	},
 
@@ -63,6 +69,7 @@ return baseclass.extend({
 		var wifiNets = data[1] || [];
 		var leases = data[2] || [];
 		var hosts = data[3];
+		var neighbors = data[4] || [];
 
 		/* sid -> band 的静态映射，构建一次，poll 时复用（UCI 在会话内不变）。 */
 		if (!this.bandBySid) {
@@ -136,6 +143,20 @@ return baseclass.extend({
 					byMac[mac].ip = lease.ipaddr;
 			}
 
+			/* 再合并内核邻居表：静态 IP 终端不会出现在 DHCP 租约里，但一定在
+			 * ARP/邻居表中有 IP<->MAC。已在表里的只补 IP；新 MAC 直接按有线
+			 * 客户端加入（无频段、无信号，稍后按"有线"显示）。 */
+			for (var n = 0; n < neighbors.length; n++) {
+				var nb = neighbors[n] || {};
+				var nmac = String(nb.mac || '').toUpperCase();
+				if (!nmac)
+					continue;
+				if (!byMac[nmac])
+					byMac[nmac] = { mac: nmac, bands: {}, ssids: {}, signal: null, name: null, ip: null };
+				if (!byMac[nmac].ip && nb.ip)
+					byMac[nmac].ip = nb.ip;
+			}
+
 			var rows = [];
 			for (var mac in byMac) {
 				var c = byMac[mac];
@@ -195,7 +216,7 @@ return baseclass.extend({
 
 			return E('div', {}, [
 				table,
-				E('p', {}, E('em', {}, '频段取自固定的 wifi-iface → radio → band 映射，phy 编号交换时仍然准确；未命中无线关联的 DHCP 客户端标为"有线"。'))
+				E('p', {}, E('em', {}, '含 DHCP、静态 IP 与无线客户端：频段取自固定的 wifi-iface → radio → band 映射，phy 编号交换时仍然准确；未命中无线关联的（含静态 IP 终端）标为"有线"。'))
 			]);
 		}, this));
 	}

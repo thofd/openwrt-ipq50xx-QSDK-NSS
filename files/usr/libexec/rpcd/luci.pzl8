@@ -145,6 +145,33 @@ net_stats() {
 	done
 }
 
+# /proc/net/arp is the resolved neighbour table. It contains every IP the
+# kernel has an ethernet address for, including statically addressed devices
+# that never appeared in DHCP — precisely the clients a DHCP-only view misses.
+#
+# Fields: "IP address  HT type  Flags  HW address  Mask  Device"
+# Flags 0x2 (ATF_COM) means the entry is complete; 0x0 is unresolved (no MAC),
+# so skip it. Skip the header line and any 0.0.0.0 placeholder. The device is
+# returned so the caller can tell LAN neighbours from the WAN side.
+arp_neighbors() {
+	printf '['
+	if [ -r /proc/net/arp ]; then
+		awk '
+			NR == 1 { next }
+			{
+				ip = $1; flags = $3; mac = $4; dev = $6;
+				if (ip == "" || ip == "0.0.0.0") next;
+				if (mac == "" || mac == "00:00:00:00:00:00") next;
+				if (index(flags, "2") == 0) next;   # ATF_COM not set -> unresolved
+				gsub(/[ \t]/, "", mac);
+				printf "%s{\"ip\":\"%s\",\"mac\":\"%s\",\"dev\":\"%s\"}", \
+				       (n++ ? "," : ""), ip, mac, dev;
+			}
+		' /proc/net/arp
+	fi
+	printf ']\n'
+}
+
 emit_status() {
 	local model cores freq gov ctemp nss wt ecm net
 	model=$(cpu_model)
@@ -188,12 +215,13 @@ emit_status() {
 
 case "$1" in
 	list)
-		printf '{"status":{}}\n'
+		printf '{"status":{},"neighbors":{}}\n'
 		;;
-	call)
+		call)
 		case "$2" in
-			status) emit_status ;;
-			*)      printf '{}\n' ;;
+			status)    emit_status ;;
+			neighbors) arp_neighbors ;;
+			*)         printf '{}\n' ;;
 		esac
 		;;
 esac
