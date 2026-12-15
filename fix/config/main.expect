@@ -1,3 +1,9 @@
 CONFIG_CCACHE=y
 CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=256
 CONFIG_TARGET_PROFILE="DEVICE_h3c_magic-rc3000-v1"
+CONFIG_FEED_packages=y
+CONFIG_FEED_luci=y
+# CONFIG_FEED_pzl8 is not set
+CONFIG_PACKAGE_adblock-fast=y
+CONFIG_PACKAGE_luci-app-adblock-fast=y
+CONFIG_PACKAGE_luci-i18n-adblock-fast-zh-cn=y

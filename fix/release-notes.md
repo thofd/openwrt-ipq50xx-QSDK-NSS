@@ -7,6 +7,8 @@ OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬
 - `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
 - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
 - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
+- **内置 Adblock Fast**（`luci-app-adblock-fast`）：DNS 层域名过滤，入口在 **服务 → Adblock Fast**，可勾选广告/成人/社交等分类或手动加黑白名单。纯用户态、**不影响 NSS 硬件加速**；局限是只能按域名拦，拦不了 App 直连和加密 DNS（DoH）
+- **修复在线装包**：固件原来的软件源里有一条 `pzl8` 死链（指向不存在的地址），导致 `apk` 每次都报 `unexpected end of file`、装不了任何在线包。已去掉这条死源、补上官方 packages/luci 源，现在可以正常 `apk add` 和在线更新过滤规则
 
 ## 本版修的 5G 问题
 
@@ -74,6 +76,7 @@ sysupgrade -n -F openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-fac
 1. 浏览器打开 `http://192.168.10.1`，首次登录没有密码
 2. 配 EasyTier：**VPN → EasyTier**，打开开关，填网络名和密钥，保存并应用
 3. 看组网状态：同一页的「连接信息」，对端、路由、连接器都在那里
+4. 用家长控制：**服务 → Adblock Fast**，勾选启用、DNS 后端选 dnsmasq，点「更新列表」拉规则，再勾选要拦的分类并应用
 
 ## 校验
 
