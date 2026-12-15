@@ -339,7 +339,9 @@ jobs:
           PY
 
           fatal=""
-          for p in libopenssl3 wget-ssl htop iperf3 curl; do
+          # curl 原来也在这个致命列表里（当年为压到 20MB 去掉的），但本版内置
+          # 的 adblock-fast 依赖 curl 拉过滤规则，必须保留，改为只报告。
+          for p in libopenssl3 wget-ssl htop iperf3; do
             if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
               echo "  PRESENT  ${p}"; fatal="$fatal $p"
             else
@@ -349,7 +351,7 @@ jobs:
           [ -z "$fatal" ] ||
               { echo "::error::still in the image:${fatal}"; exit 1; }
 
-          for p in libssl3 libiperf3 libcurl4 libncurses6 libnghttp2-14 terminfo \
+          for p in curl libssl3 libiperf3 libcurl4 libncurses6 libnghttp2-14 terminfo \
                    kmod-fs-ext4 e2fsprogs kmod-usb3 kmod-usb-xhci-hcd; do
             grep -q "^${p} - " "$FIRMWARE"/*.manifest \
                 && echo "  PRESENT  ${p} (not fatal - reporting only)" \
