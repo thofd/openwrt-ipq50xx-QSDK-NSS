@@ -9,11 +9,13 @@ CONFIG_CCACHE=y
 # 写进固件的 distfeeds.list，指向不存在的线上地址 -> apk 每次报 unexpected
 # end of file、在线装不了包。关掉它的 repository 行即可，包照常编译。
 # CONFIG_FEED_pzl8 is not set
-# 打开官方源，固件才能在线 apk add（adblock-fast 的规则更新也要联网）。
+# 打开官方源，固件才能在线 apk add（OAF 特征库在线切换版本要用）。
 CONFIG_FEED_packages=y
 CONFIG_FEED_luci=y
 
-# DNS 层家长控制：adblock-fast 纯用户态、不碰 NSS 硬件卸载。
-CONFIG_PACKAGE_adblock-fast=y
-CONFIG_PACKAGE_luci-app-adblock-fast=y
-CONFIG_PACKAGE_luci-i18n-adblock-fast-zh-cn=y
+# 验证版：源码编译 OAF（同轮内核编 kmod-oaf，vermagic 匹配），默认开启，
+# 用来实测 DPI 能否拦住被 NSS 加速的流量。appfilter 依赖的
+# libsqlite3/libcurl/libuci-lua 由 kconfig 自动选中。
+CONFIG_PACKAGE_kmod-oaf=y
+CONFIG_PACKAGE_appfilter=y
+CONFIG_PACKAGE_luci-app-oaf=y

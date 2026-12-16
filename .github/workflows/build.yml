@@ -157,6 +157,20 @@ jobs:
 
           # 选中 kmod-tun / easytier / LuCI 界面，显式关掉 web 控制台，再核对一遍。
           bash "$GITHUB_WORKSPACE/pzl8-nss/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" easytier
+      - name: 添加 OAF（验证版）
+        env:
+          OAF_REPO: https://github.com/destan19/OpenAppFilter.git
+        run: |
+          set -euo pipefail
+          # 源码接入 build tree：kmod-oaf 用同一轮内核编译，vermagic 才对得上
+          # （在线装官方预编译包必然失败）。细节在 fix/oaf.sh。
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/oaf.sh" "$GITHUB_WORKSPACE/openwrt"
+
+          # 包符号这时才存在，重跑一次 main 配置让 OAF 三包真正选中。
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/config.sh" "$GITHUB_WORKSPACE/openwrt" main
+
+          # 校验验证版：三包选中、无 adblock-fast、默认开启。
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/check-oaf.sh" "$GITHUB_WORKSPACE/openwrt"
       - name: 校验必需配置项
         run: |
           cd openwrt
@@ -340,7 +354,7 @@ jobs:
 
           fatal=""
           # curl 原来也在这个致命列表里（当年为压到 20MB 去掉的），但本版内置
-          # 的 adblock-fast 依赖 curl 拉过滤规则，必须保留，改为只报告。
+          # 的 OAF（appfilter）依赖 curl 做在线特征库，必须保留，改为只报告。
           for p in libopenssl3 wget-ssl htop iperf3; do
             if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
               echo "  PRESENT  ${p}"; fatal="$fatal $p"

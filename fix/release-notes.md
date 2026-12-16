@@ -7,8 +7,39 @@ OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬
 - `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
 - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
 - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
-- **内置 Adblock Fast**（`luci-app-adblock-fast`）：DNS 层域名过滤，入口在 **服务 → Adblock Fast**，可勾选广告/成人/社交等分类或手动加黑白名单。纯用户态、**不影响 NSS 硬件加速**；局限是只能按域名拦，拦不了 App 直连和加密 DNS（DoH）
-- **修复在线装包**：固件原来的软件源里有一条 `pzl8` 死链（指向不存在的地址），导致 `apk` 每次都报 `unexpected end of file`、装不了任何在线包。已去掉这条死源、补上官方 packages/luci 源，现在可以正常 `apk add` 和在线更新过滤规则
+- **内置 OpenAppFilter 验证版**（`luci-app-oaf` + `appfilter` + `kmod-oaf`）：从源码编译、**默认开启**，入口在 **服务 → OAF行为管理**。这版专门用来实测一件事——OAF 的 DPI 到底能不能拦住被 NSS 加速的流量（详见下方"验证版说明"）
+- **不再内置 Adblock Fast**：上一版的域名层过滤已移除
+- **修复在线装包**：固件原来的软件源里有一条 `pzl8` 死链（指向不存在的地址），导致 `apk` 每次都报 `unexpected end of file`、装不了任何在线包。已去掉这条死源、补上官方 packages/luci 源，现在可以正常 `apk add`
+
+## OAF 验证版：请这样测
+
+这版把 OAF 从源码编译进固件（`kmod-oaf` 用**同一轮内核**编译，所以不存在在线装包时的 vermagic 不匹配），并且**默认开启**四项功能——为的是一次测清楚"它到底拦不拦得住 NSS 加速流量"。
+
+**背景**：OAF 作者本人说过（issue #287）：NAT 卸载会把包直接转发出去、不经过 OAF 的 DPI 模块。本机的 NSS 硬件加速就是这类快速路径。所以存在两种可能：OAF 拦得住（理想），或完全拦不住（白占空间）。这版就是来验的，不是最终版。
+
+**测法**（刷机后）：
+
+1. 手机连本路由器 WiFi，确认能正常上网
+2. LuCI → **服务 → OAF行为管理 → 设置**，确认「开启应用过滤」等已开（默认开）
+3. 在「特征库」页点「更新列表」，再点目标版本旁的「切换」；或用基础库直接测
+4. 加一条规则：选一个明显的 App（如"抖音"）或网站 → 动作"禁止"，对所有设备生效
+5. 用手机实测该 App / 网站是否被拦（HTTP 的网站最容易验证，如先拿 `google.com` 之类直连站点试）
+6. SSH 取加速计数，确认测试期间 NSS 确实在加速：
+
+```sh
+cat /sys/kernel/debug/ecm/ecm_nss_ipv4/accelerated_count
+grep -E 'ipv4_(rx|tx)_(pkts|bytes).*special' /sys/kernel/debug/qca-nss-drv/stats/ipv4
+```
+
+**判读**：
+
+| 结果 | 含义 | 下一步 |
+|---|---|---|
+| 规则生效拦住了 + 加速计数 > 0 | DPI 与 NSS 真共存 | 保留 OAF，做正式版 |
+| 拦不住 + 加速计数 > 0 | DPI 看不到 NSS 加速流（作者说的那种） | 去掉 OAF，回到 DNS 层方案 |
+| 拦住了但加速计数归零 | 靠关掉 NSS 换来的，吞吐会腰斩 | 去掉 OAF |
+
+测完告诉我结果，我再按结论出最终版。注意 QUIC（UDP 443）会让 App 识别失效，测的时候优先用普通 HTTPS 网站，别用 YouTube/Instagram 这类强 QUIC 的。
 
 ## 本版修的 5G 问题
 
@@ -76,7 +107,7 @@ sysupgrade -n -F openwrt-qualcommax-ipq50xx-h3c_magic-rc3000v1-HW-B-squashfs-fac
 1. 浏览器打开 `http://192.168.10.1`，首次登录没有密码
 2. 配 EasyTier：**VPN → EasyTier**，打开开关，填网络名和密钥，保存并应用
 3. 看组网状态：同一页的「连接信息」，对端、路由、连接器都在那里
-4. 用家长控制：**服务 → Adblock Fast**，勾选启用、DNS 后端选 dnsmasq，点「更新列表」拉规则，再勾选要拦的分类并应用
+4. 测 OAF（本版重点）：**服务 → OAF行为管理**，按上面「OAF 验证版：请这样测」一节加规则实测，并把结果告诉我
 
 ## 校验
 
