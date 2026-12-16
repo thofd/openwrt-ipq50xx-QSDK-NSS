@@ -8,6 +8,7 @@ fix/
 ├── check-5g.sh                  守住出厂 5G 配置：非 DFS 频宽/信道 + 有效国家码
 ├── check-clients.sh             守住概览页「在线客户端」卡片：UCI 静态频段映射 + 四路数据源
 ├── check-memory.sh              守住概览页内存卡片的交换区：按「已用」画（预演 002 补丁）
+├── check-webui.sh               守住两处 LuCI 界面改动：uHTTPd 端口 + 防火墙 IPv6 外网开关（预演补丁）
 ├── config.sh                    往 .config 追加选项 + defconfig + 核对
 ├── easytier.sh                  拉 EasyTier、验版本、取 UPX、打补丁
 ├── release-notes.sh             用 release-notes.md 渲染发布说明

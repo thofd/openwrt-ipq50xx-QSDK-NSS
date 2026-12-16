@@ -204,6 +204,10 @@ jobs:
           [ "$missing" = 0 ] || { echo "::error::必需配置项不全"; exit 1; }
           echo "  必需配置项齐全"
 
+          # LuCI 两处界面改动（feeds/luci 包的 quilt 补丁）：管理权页的 uHTTPd 端口、
+          # 防火墙通用设置的 IPv6 外网开关。先在上游文件副本上预演补丁是否打得上。
+          bash "$GITHUB_WORKSPACE/pzl8-nss/fix/check-webui.sh"             "$GITHUB_WORKSPACE/openwrt"
+
       - name: 预置上游失效的源码包
         run: |
           set -u

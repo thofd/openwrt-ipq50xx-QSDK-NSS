@@ -1,0 +1,47 @@
+luci-app-firewall: add "allow WAN IPv6 access to router" switch
+
+Add a flag to General Settings that toggles a named firewall rule
+(wan_ipv6_router_access, named Allow-WAN-IPv6-Router) accepting IPv6
+traffic from the wan zone destined to the router itself (input), e.g. the
+LuCI web page, SSH and ping.
+
+The switch state is the presence of that rule section: checking it writes
+the rule (family ipv6, src wan, target ACCEPT), unchecking removes it.
+Nothing else in the defaults section is touched, so fw4 needs no new option.
+
+Base is the zones.js after 001-add-fullcone-options.patch (SONiC fullcone),
+hence the numbering 002.
+
+
+--- a/htdocs/luci-static/resources/view/firewall/zones.js
++++ b/htdocs/luci-static/resources/view/firewall/zones.js
+@@ -62,6 +62,29 @@
+ 		o.rmempty = true;
+ 		o.optional = true;
+ 
++		o = s.option(form.Flag, 'allow_wan_ipv6', _('允许外网通过 IPv6 访问路由器'),
++			_('允许来自 wan 区域的 IPv6 流量访问路由器本身（LuCI 管理页面、SSH 等）。开关只增加或删除一条防火墙规则 Allow-WAN-IPv6-Router。'));
++		o.cfgvalue = function(section_id) {
++			return uci.get('firewall', 'wan_ipv6_router_access') ? '1' : '0';
++		};
++		o.write = function(section_id, value) {
++			if (value == '1') {
++				if (!uci.get('firewall', 'wan_ipv6_router_access'))
++					uci.add('firewall', 'rule', 'wan_ipv6_router_access');
++
++				uci.set('firewall', 'wan_ipv6_router_access', 'name', 'Allow-WAN-IPv6-Router');
++				uci.set('firewall', 'wan_ipv6_router_access', 'src', 'wan');
++				uci.set('firewall', 'wan_ipv6_router_access', 'family', 'ipv6');
++				uci.set('firewall', 'wan_ipv6_router_access', 'target', 'ACCEPT');
++			}
++			else {
++				uci.remove('firewall', 'wan_ipv6_router_access');
++			}
++		};
++		o.remove = function(section_id) {
++			uci.remove('firewall', 'wan_ipv6_router_access');
++		};
++
+ 		let p = [
+ 			s.option(form.ListValue, 'input', _('Input')),
+ 			s.option(form.ListValue, 'output', _('Output')),

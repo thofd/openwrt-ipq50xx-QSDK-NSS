@@ -1,0 +1,76 @@
+luci-mod-system: expose uHTTPd HTTP/HTTPS ports on the HTTP(S) Access page
+
+The HTTP(S) Access page under System -> Administration only carries the
+redirect_https flag. The listening ports are buried in the listen_http and
+listen_https list options ("0.0.0.0:80", "[::]:80"), which cannot be edited
+from the web UI.
+
+Add an HTTP port and an HTTPS port field. Reading takes the port from the
+first listen_<proto> entry (plain "addr:port" form, with a fallback to 80 /
+443 when the list is empty or has no port). Writing rewrites every entry of
+the list preserving its address, so the IPv4 (0.0.0.0) and IPv6 ([::])
+listeners move to the new port together; an empty list becomes the default
+0.0.0.0:PORT and [::]:PORT pair.
+
+--- a/htdocs/luci-static/resources/view/system/uhttpd.js
++++ b/htdocs/luci-static/resources/view/system/uhttpd.js
+@@ -1,6 +1,7 @@
+ 'use strict';
+ 'require view';
+ 'require form';
++'require uci';
+ 
+ return view.extend({
+ 	render: function() {
+@@ -11,9 +12,51 @@
+ 		s = m.section(form.NamedSection, 'main', 'uhttpd', _('Settings'));
+ 		s.addremove = false;
+ 
++		function getPort(sid, opt, def) {
++			var vals = L.toArray(uci.get('uhttpd', sid, opt));
++
++			for (var i = 0; i < vals.length; i++) {
++				var m = /:(\d+)$/.exec(vals[i]);
++
++				if (m) return m[1];
++				if (/^\d+$/.test(vals[i])) return vals[i];
++			}
++
++			return def;
++		}
++
++		function setPort(sid, opt, port) {
++			var vals = L.toArray(uci.get('uhttpd', sid, opt));
++			var out = [];
++
++			for (var i = 0; i < vals.length; i++) {
++				var v = String(vals[i]);
++
++				if (/:\d+$/.test(v)) out.push(v.replace(/:\d+$/, ':' + port));
++				else if (/^\d+$/.test(v)) out.push(port);
++				else out.push(v + ':' + port);
++			}
++
++			if (out.length == 0) out = [ '0.0.0.0:' + port, '[::]:' + port ];
++
++			uci.set('uhttpd', sid, opt, out);
++		}
++
+ 		o = s.option(form.Flag, 'redirect_https', _('Redirect to HTTPS'), _('Enable automatic redirection of <abbr title="Hypertext Transfer Protocol">HTTP</abbr> requests to <abbr title="Hypertext Transfer Protocol Secure">HTTPS</abbr> port.'));
+ 		o.rmempty = false;
+ 
++		o = s.option(form.Value, 'http_port', _('HTTP 端口'), _('uHTTPd 接受 HTTP 请求的端口；IPv4 与 IPv6 的监听地址会同步修改。'));
++		o.datatype = 'port';
++		o.rmempty = false;
++		o.cfgvalue = function(section_id) { return getPort(section_id, 'listen_http', '80'); };
++		o.write = function(section_id, value) { setPort(section_id, 'listen_http', value); };
++
++		o = s.option(form.Value, 'https_port', _('HTTPS 端口'), _('uHTTPd 接受 HTTPS 请求的端口；IPv4 与 IPv6 的监听地址会同步修改。'));
++		o.datatype = 'port';
++		o.rmempty = false;
++		o.cfgvalue = function(section_id) { return getPort(section_id, 'listen_https', '443'); };
++		o.write = function(section_id, value) { setPort(section_id, 'listen_https', value); };
++
+ 		return m.render();
+ 	}
+ });
