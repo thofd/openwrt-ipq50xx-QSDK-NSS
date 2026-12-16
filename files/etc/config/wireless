@@ -57,6 +57,7 @@ config wifi-device 'radio1'
 	option channel '36'
 	option htmode 'HE80'
 	option country 'CN'
+	option acs_exclude_dfs '1'
 	option cell_density '0'
 
 config wifi-iface 'default_radio1'

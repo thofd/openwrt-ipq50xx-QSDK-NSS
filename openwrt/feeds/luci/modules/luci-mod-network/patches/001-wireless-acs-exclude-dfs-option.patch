@@ -1,0 +1,26 @@
+luci-mod-network: add "avoid DFS when auto-selecting channel" checkbox
+
+The 5G radio with channel "auto" runs hostapd ACS, which may land on a DFS
+channel (52-64 / 100-144). Once there, mac80211 refuses to scan (Resource
+busy -16): the LuCI scan only shows the local AP and boot waits for a 62 s
+CAC. An unsigned checkbox to enable acs_exclude_dfs (hostapd already
+supports it: wifi/hostapd.uc passes it through, the wifi-device schema
+documents it) makes ACS pick only non-DFS channels.
+
+Add the flag to the radio's General Setup tab, shown for 5g only (same
+_freq '!contains' pattern as legacy_rates for 2g), defaulting to on. Old
+configs that lack the option render checked and get written on save.
+
+--- a/htdocs/luci-static/resources/view/network/wireless.js
++++ b/htdocs/luci-static/resources/view/network/wireless.js
+@@ -1024,6 +1024,10 @@
+ 					o = ss.taboption('general', form.Flag, 'legacy_rates', _('Allow legacy 802.11b rates'), _('Legacy or badly behaving devices may require legacy 802.11b rates to interoperate. Airtime efficiency may be significantly reduced where these are used. It is recommended to not allow 802.11b rates where possible.'));
+ 					o.depends({'_freq': '2g', '!contains': true});
+ 
++					o = ss.taboption('general', form.Flag, 'acs_exclude_dfs', _('自动选信道时避开 DFS'), _('5G 自动选信道（ACS）只在非 DFS 信道里选择，避免落到 DFS 信道后 mac80211 拒绝扫描（扫描只剩本机、开机还要等 CAC）。'));
++					o.depends({'_freq': '5g', '!contains': true});
++					o.default = '1';
++
+ 					o = ss.taboption('general', CBIWifiTxPowerValue, 'txpower', _('Maximum transmit power'), _('Specifies the maximum transmit power the wireless radio may use. Depending on regulatory requirements and wireless usage, the actual transmit power may be reduced by the driver.'));
+ 					o.wifiNetwork = radioNet;
+ 

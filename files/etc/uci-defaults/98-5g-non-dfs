@@ -37,15 +37,19 @@ case "$htmode" in
     ;;
 esac
 
-# 信道：auto/空，或落在 DFS 段（52-64 / 100-144）→ 钉到非 DFS 的 36
-# （5G 的 auto 会走 hostapd ACS，可能把 80M 选到 DFS 段；一旦在 DFS 上
-#  mac80211 就拒绝扫描，LuCI 只看得见本机。2.4G 的 auto 不在此脚本内。）
+# 自动选信道（ACS）默认排除 DFS：channel=auto 时只在非 DFS 信道（36-48 /
+# 149-161）里选，不会落到 DFS 段后扫描被 mac80211 拒绝。只在未设置时补 1；
+# 用户显式取消（0）或旧配置里的 1 都保留。
+excl=$(uci -q get "wireless.$sect.acs_exclude_dfs" 2>/dev/null)
+if [ -z "$excl" ]; then
+  uci -q set "wireless.$sect.acs_exclude_dfs=1"
+  changed=1
+fi
+
+# 信道落在 DFS 段（52-64 / 100-144）时也移回非 DFS 的 36；auto 不再强改
 channel=$(uci -q get "wireless.$sect.channel" 2>/dev/null)
 case "$channel" in
-  ''|auto)
-    uci -q set "wireless.$sect.channel=36"
-    changed=1
-    ;;
+  ''|auto) : ;;
   *)
     if [ "$channel" -ge 52 ] 2>/dev/null && [ "$channel" -le 144 ] 2>/dev/null; then
       uci -q set "wireless.$sect.channel=36"
@@ -56,6 +60,6 @@ esac
 
 if [ "$changed" -eq 1 ]; then
   uci commit wireless
-  logger -t 5g-fix "5G 已切到非 DFS 的 HE80/36 与 country CN（扫描与开机等待）" 2>/dev/null || true
+  logger -t 5g-fix "5G 已切到非 DFS 配置（country CN / HE80 / 36 / ACS 排除 DFS）（扫描与开机等待）" 2>/dev/null || true
 fi
 exit 0

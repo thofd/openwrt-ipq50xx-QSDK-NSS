@@ -12,6 +12,7 @@ OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬
 - **修复在线装包**：固件原来的软件源里有一条 `pzl8` 死链（指向不存在的地址），导致 `apk` 每次都报 `unexpected end of file`、装不了任何在线包。已去掉这条死源、补上官方 packages/luci 源，现在可以正常 `apk add`
 - **系统 → 管理权 → HTTP(S) Access 新增端口设置**：可直接改 HTTP 端口（默认 80）与 HTTPS 端口（默认 443），IPv4 与 IPv6 的监听地址同步修改
 - **网络 → 防火墙 → 通用设置新增「允许外网通过 IPv6 访问路由器」开关**：开启后放行来自 wan 区域的 IPv6 入站流量访问路由器本身（LuCI 管理页、SSH、ping 等），关闭即撤销
+- **无线设备设置页新增「自动选信道时避开 DFS」勾选项（默认选中）**：5G 信道选「自动」时 ACS 只在非 DFS 信道里选，不会落到 DFS 段；`98-5g-non-dfs` 会给保留的旧配置补上这个默认
 
 ## OAF 验证版：请这样测
 
@@ -48,7 +49,7 @@ grep -E 'ipv4_(rx|tx)_(pkts|bytes).*special' /sys/kernel/debug/qca-nss-drv/stats
 上游 Quens 项目的实测结论：5G 在 160 MHz / DFS 信道下，mac80211 会直接拒绝扫描（`iw scan` 返回 `Resource busy`），LuCI 的信道分析只剩本地 AP；hostapd 还要先跑 62 秒雷达检测才发 beacon。HE80 + 36–48 + 国家码 CN 没有这两个问题。
 
 - 出厂配置固定 `HE80 / 信道 36 / country CN`，构建时加断言，防止回退到 160 MHz 或 DFS 信道
-- 新增 `98-5g-non-dfs`：刷机后即使你保留了旧配置，也会把世界域、160 MHz、DFS 信道纠正回来，5G 的 `channel auto` 也钉到 36（ACS 可能落到 DFS 段，导致扫描被拒）；SSID 与密钥不动
+- 新增 `98-5g-non-dfs`：刷机后即使你保留了旧配置，也会把世界域、160 MHz、DFS 信道纠正回来，并给 5G 补上 `acs_exclude_dfs=1`（自动选信道只在非 DFS 里选，扫描不再被拒）；SSID 与密钥不动
 - **不取消 NSS 卸载**：5G 吞吐保持不变，扫描和开机等待按上游的解法处理
 
 ## 概览页新增「在线客户端」列表
@@ -87,6 +88,7 @@ grep -E 'ipv4_(rx|tx)_(pkts|bytes).*special' /sys/kernel/debug/qca-nss-drv/stats
 
 - **系统 → 管理权 → HTTP(S) Access**：除原有的「Redirect to HTTPS」外，现在有 **HTTP 端口** 与 **HTTPS 端口** 两个输入框。值取自 `uhttpd` 配置的 `listen_http` / `listen_https`（如 `0.0.0.0:80`、`[::]:80`），保存时**保留地址只换端口**，IPv4 与 IPv6 两条监听一起改；列表为空时按 `0.0.0.0:端口` + `[::]:端口` 生成
 - **网络 → 防火墙 → 通用设置**：新增 **「允许外网通过 IPv6 访问路由器」** 开关。开启时写入一条名为 `Allow-WAN-IPv6-Router` 的防火墙规则（源 `wan`、`family ipv6`、动作 `ACCEPT`，目的为路由器本身），关闭时删除该规则；默认关闭。规则在 **网络 → 防火墙 → 流量规则** 里也能看到并单独管理
+- **网络 → 无线 → 编辑 radio1（5G）→ 常规设置**：新增 **「自动选信道时避开 DFS」** 勾选项（`acs_exclude_dfs`，默认勾选）。勾选后 5G 信道选「自动」时 ACS 只在非 DFS 信道（36–48 / 149–161）里选，不会落到 52–64、100–144 的 DFS 段（DFS 上 mac80211 拒绝扫描，只剩本机）
 
 ## 下载哪个
 

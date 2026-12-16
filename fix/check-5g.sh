@@ -20,6 +20,7 @@ awk -v file="$f" '
       if ($2 == "country") country[sec] = clean($3)
       if ($2 == "htmode")  htmode[sec]  = clean($3)
       if ($2 == "channel") channel[sec] = clean($3)
+      if ($2 == "acs_exclude_dfs") acsdfs[sec] = clean($3)
     }
   }
   END {
@@ -27,10 +28,13 @@ awk -v file="$f" '
     for (k in band) if (band[k] == "5g") s = k
     if (s == "") { print "::error::出厂配置没有 band=5g 的射频"; bad = 1 }
     else {
-      c = country[s]; h = htmode[s]; ch = channel[s]
-      printf "  5G(%s): band=%s country=%s htmode=%s channel=%s\n", s, band[s], c, h, ch
+      c = country[s]; h = htmode[s]; ch = channel[s]; ax = acsdfs[s]
+      printf "  5G(%s): band=%s country=%s htmode=%s channel=%s acs_exclude_dfs=%s\n", s, band[s], c, h, ch, (ax == "" ? "(缺)" : ax)
       if (c == "" || c == "00" || c == "world") {
         print "::error::5G 国家码为空或世界域，5G 会退化成被动扫描"; bad = 1
+      }
+      if (ax != "1") {
+        print "::error::5G 出厂配置没开 acs_exclude_dfs=1（自动选信道可能落到 DFS）"; bad = 1
       }
       if (h ~ /160/) {
         print "::error::5G 又用回 160 MHz：必含 DFS，mac80211 会拒绝扫描"; bad = 1
