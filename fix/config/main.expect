@@ -4,6 +4,5 @@ CONFIG_TARGET_PROFILE="DEVICE_h3c_magic-rc3000-v1"
 CONFIG_FEED_packages=y
 CONFIG_FEED_luci=y
 # CONFIG_FEED_pzl8 is not set
-CONFIG_PACKAGE_kmod-oaf=y
-CONFIG_PACKAGE_appfilter=y
-CONFIG_PACKAGE_luci-app-oaf=y
+# OAF 三包与依赖不在 expect 校验：源码由 fix/oaf.sh 在后面步骤才接入，
+# 此刻 kconfig 还没有这些符号；统一由 fix/check-oaf.sh 在接入后校验。
