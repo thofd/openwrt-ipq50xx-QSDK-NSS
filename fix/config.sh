@@ -18,6 +18,12 @@ cat "$extra" >> "$tree/.config"
 
 while IFS= read -r line; do
   [ -n "$line" ] || continue
+  # 注释行（含 kconfig 的 "# CONFIG_X is not set" 除外）只是说明，不是校验项。
+  # 只有 "# xxx is not set" 这种才是真正的期望值，其余 # 开头跳过。
+  case "$line" in
+    '# '*) case "$line" in *' is not set') ;; *) continue ;; esac ;;
+    '#'*) continue ;;
+  esac
   if grep -qxF -- "$line" "$tree/.config"; then
     echo "  生效 $line"
   else
