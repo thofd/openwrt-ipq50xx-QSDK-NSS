@@ -387,6 +387,24 @@ jobs:
             exit 1
           fi
           echo "easytier: core + cli in, web console out"
+
+          # OAF 验证版产物断言：配置对了不等于打进镜像了，这里核对最终产物。
+          # manifest 里包名格式是 "pkg - version"，内核包名是 kmod-oaf。
+          oaf_missing=""
+          for p in kmod-oaf appfilter luci-app-oaf; do
+            if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
+              echo "  OAF PRESENT  ${p}"
+            else
+              echo "::error::OAF 包未进产物: ${p}"; oaf_missing="$oaf_missing $p"
+            fi
+          done
+          [ -z "$oaf_missing" ] || { echo "::error::OAF 产物缺失:${oaf_missing}"; exit 1; }
+          # 内核模块 oaf.ko 必须真的编出来（vermagic 与同轮内核匹配）。
+          if ! find "$GITHUB_WORKSPACE/openwrt/build_dir" -name 'oaf.ko' 2>/dev/null | grep -q .; then
+            echo "::error::找不到 oaf.ko，kmod-oaf 没有真正编译出来"
+            exit 1
+          fi
+          echo "oaf: kmod-oaf.ko + appfilter + luci-app-oaf 全部进产物"
       - name: 校验交换机驱动已编译
         run: |
           set -uo pipefail
