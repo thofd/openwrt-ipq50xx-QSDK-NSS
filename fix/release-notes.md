@@ -48,7 +48,7 @@ grep -E 'ipv4_(rx|tx)_(pkts|bytes).*special' /sys/kernel/debug/qca-nss-drv/stats
 上游 Quens 项目的实测结论：5G 在 160 MHz / DFS 信道下，mac80211 会直接拒绝扫描（`iw scan` 返回 `Resource busy`），LuCI 的信道分析只剩本地 AP；hostapd 还要先跑 62 秒雷达检测才发 beacon。HE80 + 36–48 + 国家码 CN 没有这两个问题。
 
 - 出厂配置固定 `HE80 / 信道 36 / country CN`，构建时加断言，防止回退到 160 MHz 或 DFS 信道
-- 新增 `98-5g-non-dfs`：刷机后即使你保留了旧配置，也会把世界域、160 MHz、DFS 信道纠正回来；SSID 与密钥不动
+- 新增 `98-5g-non-dfs`：刷机后即使你保留了旧配置，也会把世界域、160 MHz、DFS 信道纠正回来，5G 的 `channel auto` 也钉到 36（ACS 可能落到 DFS 段，导致扫描被拒）；SSID 与密钥不动
 - **不取消 NSS 卸载**：5G 吞吐保持不变，扫描和开机等待按上游的解法处理
 
 ## 概览页新增「在线客户端」列表

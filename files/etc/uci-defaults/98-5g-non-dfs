@@ -37,10 +37,15 @@ case "$htmode" in
     ;;
 esac
 
-# 信道落在 DFS 段（52-64 / 100-144）时也移回非 DFS 的 36
+# 信道：auto/空，或落在 DFS 段（52-64 / 100-144）→ 钉到非 DFS 的 36
+# （5G 的 auto 会走 hostapd ACS，可能把 80M 选到 DFS 段；一旦在 DFS 上
+#  mac80211 就拒绝扫描，LuCI 只看得见本机。2.4G 的 auto 不在此脚本内。）
 channel=$(uci -q get "wireless.$sect.channel" 2>/dev/null)
 case "$channel" in
-  ''|auto) : ;;
+  ''|auto)
+    uci -q set "wireless.$sect.channel=36"
+    changed=1
+    ;;
   *)
     if [ "$channel" -ge 52 ] 2>/dev/null && [ "$channel" -le 144 ] 2>/dev/null; then
       uci -q set "wireless.$sect.channel=36"
