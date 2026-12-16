@@ -5,11 +5,12 @@
 # 绕开"官方预编译 kmod 与本 fork vermagic 不匹配"的办法（在线 apk add 必然
 # 失败：kmod-oaf 要求 kernel=...175dffd3..., 本固件是 ...5914092a...）。
 #
-# OAF 源码是三个独立子目录，不是标准单包布局：
-#   oaf/              -> KernelPackage/oaf（内核 DPI 模块，用 LINUX_DIR 同轮编译）
-#   open-app-filter/  -> Package/appfilter（用户态 oafd + 特征库）
-#   luci-app-oaf/     -> LuCI 界面
-# 复制时把 open-app-filter 改名为 appfilter，与包名一致。
+# 接法照官方 README：整个仓库 clone 到 package/OpenAppFilter，三个子包
+# （oaf / open-app-filter / luci-app-oaf）由 OpenWrt 递归扫描自动发现。
+# 只要选中 luci-app-oaf，它会通过 LUCI_DEPENDS (+appfilter +kmod-oaf) 把
+# 另外两个一起带上——这也是官方"echo CONFIG_PACKAGE_luci-app-oaf=y 即可"
+# 的原理。不要拆分到 feeds/luci/applications/：那需要 feed 索引重新生成，
+# 否则 CONFIG_PACKAGE_luci-app-oaf 符号根本不存在（本次踩过的坑）。
 #
 # 验证版：保留上游默认配置（appfilter/macfilter/tcp_rst/record 全为 1），
 # 即刷机后 OAF 直接开启，用来实测"DPI 能否拦住被 NSS 加速的流量"。
@@ -30,26 +31,27 @@ for d in oaf open-app-filter luci-app-oaf; do
         { echo "::error::OAF 源码缺 $d/Makefile"; exit 1; }
 done
 
-# 目标目录：内核包/用户态包放 package/，LuCI 包放 feeds/luci/applications/
-# 让它和别的 luci app 一起被 luci.mk 处理（include $(TOPDIR)/feeds/luci/luci.mk）。
-mkdir -p "$tree/package" "$tree/feeds/luci/applications"
-rm -rf "$tree/package/oaf" "$tree/package/appfilter" "$tree/feeds/luci/applications/luci-app-oaf"
-cp -a "$src/oaf-src/oaf" "$tree/package/oaf"
-cp -a "$src/oaf-src/open-app-filter" "$tree/package/appfilter"
-cp -a "$src/oaf-src/luci-app-oaf" "$tree/feeds/luci/applications/luci-app-oaf"
-
-# 刷新 feed 索引，让 luci-app-oaf 出现在 make menuconfig 里；feeds install -a
-# 会把它链接到 package/feeds/luci/。前面 setup.sh 已经 update/install 过，这里
-# 只针对新增的包补一次 install，不动其它 feed。
-( cd "$tree" && ./scripts/feeds install -a >/dev/null )
+# 照官方：整体放到 package/OpenAppFilter（一个包目录，内含三个子包）。
+# luci-app-oaf 的 Makefile include $(TOPDIR)/feeds/luci/luci.mk —— luci feed
+# 已在 setup.sh 里 install 过，feeds/luci/luci.mk 存在，无需动 feed 索引。
+mkdir -p "$tree/package"
+rm -rf "$tree/package/OpenAppFilter"
+cp -a "$src/oaf-src" "$tree/package/OpenAppFilter"
 
 # 校验默认配置确实是"开启"——验证版就是要 OAF 装上即生效。
-cfg="$tree/package/appfilter/files/fwx.config"
+cfg="$tree/package/OpenAppFilter/open-app-filter/files/fwx.config"
 for line in "option enable 1" "option tcp_rst '1'"; do
     grep -qF "$line" "$cfg" || { echo "::error::OAF 默认配置不含 '$line'（验证版需默认开启）"; exit 1; }
 done
 grep -q '^config appfilter appfilter' "$cfg" || { echo "::error::fwx.config 结构异常"; exit 1; }
 echo '  OAF 默认开启（验证版）：appfilter/macfilter/record/tcp_rst 均为上游默认 1'
+
+# 校验三个包的 Makefile 都能被 OpenWrt 识别（防止源码结构变化静默漏包）。
+for d in oaf open-app-filter luci-app-oaf; do
+    grep -q 'include $(TOPDIR)/rules.mk' "$tree/package/OpenAppFilter/$d/Makefile" ||
+        { echo "::error::$d/Makefile 不是合法 OpenWrt 包"; exit 1; }
+done
+echo '  OAF 三个子包结构校验通过'
 
 {
     echo "OAF_COMMIT=$commit"

@@ -50,7 +50,8 @@ if grep -qE '^CONFIG_PACKAGE_(adblock-fast|luci-app-adblock-fast|luci-i18n-adblo
 fi
 
 # 验证版要"装上即开启"：源码默认配置必须是开启态。
-fwxc="$tree/package/appfilter/files/fwx.config"
+# 源码整体放在 package/OpenAppFilter/，用户态包是 open-app-filter 子目录。
+fwxc="$tree/package/OpenAppFilter/open-app-filter/files/fwx.config"
 if [ -f "$fwxc" ]; then
     grep -qF 'config appfilter appfilter' "$fwxc" || { echo "::error::fwx.config 缺 appfilter 段"; bad=1; }
     awk '/^config appfilter appfilter/{f=1} f&&/option enable/{print; exit}' "$fwxc" |
