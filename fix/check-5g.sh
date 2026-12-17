@@ -45,4 +45,20 @@ awk -v file="$f" '
     }
     exit bad ? 1 : 0
   }
-' "$f"
+' "$f" || exit 1
+
+# 运行时兜底：把 wifi-scripts 的设备 schema 里 acs_exclude_dfs 的默认值改成 true。
+# 这样即使 UCI 没写这个选项（旧配置保留、备份恢复、升级脚本没跑到），
+# hostapd 生成配置时也是 acs_exclude_dfs=1，ACS 仍然避开 DFS。
+root=$(cd "$(dirname "$f")/../.." && pwd)
+schema="$root/usr/share/schema/wireless.wifi-device.json"
+[ -f "$schema" ] || { echo "::error::找不到 schema 覆盖文件：$schema"; exit 1; }
+awk '
+  /"acs_exclude_dfs"/ { inblk = 1 }
+  inblk && /"default"[[:space:]]*:[[:space:]]*true/ { ok = 1; inblk = 0 }
+  inblk && /"default"[[:space:]]*:[[:space:]]*false/ { bad = 1; inblk = 0 }
+  END {
+    if (!ok || bad) { print "::error::schema 里 acs_exclude_dfs 默认值不是 true"; exit 1 }
+    print "  schema 默认 acs_exclude_dfs=true"
+  }
+' "$schema"

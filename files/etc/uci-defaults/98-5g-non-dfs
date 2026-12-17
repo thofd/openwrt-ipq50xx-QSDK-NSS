@@ -13,7 +13,8 @@
 [ -f /etc/config/wireless ] || exit 0
 
 # 按 band 找 5G 段，不依赖 section 一定叫 radio1
-sect=$(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)\.band=5g$/\1/p' | head -1)
+# 注意 uci show 的值带单引号（band='5g'），匹配时不要写死没有引号的形式
+sect=$(uci -q show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.]*\)\.band=.*5g.*$/\1/p" | head -1)
 [ -n "$sect" ] || sect=radio1
 uci -q get "wireless.$sect" >/dev/null 2>&1 || exit 0
 
