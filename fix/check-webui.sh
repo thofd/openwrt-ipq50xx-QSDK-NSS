@@ -73,7 +73,8 @@ if ! patch -p1 --fuzz=0 -d "$tmp/mn" < "$mn_p" >/dev/null 2>&1; then
     echo "::error::acs_exclude_dfs 补丁打不上，上游 wireless.js 变了，重新对一次 diff"
     exit 1
 fi
-for needle in 'acs_exclude_dfs' "'_freq': '5g'" 'form.Flag' "o.default = '1'"; do
+for needle in 'acs_exclude_dfs' "'_freq': '5g'" 'form.Flag' "o.default = '1'" \
+              'o.rmempty = false'; do
     grep -qF -- "$needle" "$tmp/mn/$mn_rel" ||
         { echo "::error::acs_exclude_dfs 补丁缺 [$needle]"; exit 1; }
 done
