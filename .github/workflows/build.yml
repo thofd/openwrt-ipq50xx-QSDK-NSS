@@ -395,7 +395,7 @@ jobs:
           # UPnP / DDNS / Wake-on-LAN 产物断言：配置对了不等于打进镜像了。
           # manifest 里包名格式是 "pkg - version"。
           net_missing=""
-          for p in luci-app-upnp miniupnpd luci-app-ddns ddns-scripts luci-app-wol etherwake wakeonlan \
+          for p in luci-app-upnp miniupnpd-nftables luci-app-ddns ddns-scripts luci-app-wol etherwake wakeonlan \
                    luci-i18n-upnp-zh-cn luci-i18n-ddns-zh-cn luci-i18n-wol-zh-cn; do
             if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
               echo "  NET PRESENT  ${p}"
@@ -404,8 +404,12 @@ jobs:
             fi
           done
           [ -z "$net_missing" ] || { echo "::error::网络工具产物缺失:${net_missing}"; exit 1; }
-          # WoL 两种后端的可执行文件都要真正在镜像里（不是只装了包）。
+          # 守护进程/后端二进制要真正在镜像里（不是只装了包）。
           bd="$GITHUB_WORKSPACE/openwrt/build_dir"
+          # miniupnpd 是变体包：守护进程二进制在 /usr/sbin/miniupnpd。
+          find "$bd" -path "*root-*/usr/sbin/miniupnpd" 2>/dev/null | grep -q . ||
+              { echo "::error::miniupnpd 守护进程未进镜像"; exit 1; }
+          # WoL 两种后端：etherwake 与 wakeonlan 都在 /usr/bin/。
           for b in etherwake wakeonlan; do
             find "$bd" -path "*root-*/usr/bin/$b" 2>/dev/null | grep -q . ||
                 { echo "::error::$b 二进制未进镜像"; exit 1; }

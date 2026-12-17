@@ -21,10 +21,13 @@ CONFIG_PACKAGE_appfilter=y
 CONFIG_PACKAGE_luci-app-oaf=y
 
 # 网络实用工具：UPnP / DDNS / Wake-on-LAN。
-# UPnP：luci-app-upnp 自动拉起 miniupnpd（+rpcd-mod-ucode）。
+# UPnP：luci-app-upnp 需要 miniupnpd。miniupnpd 是变体包，真实符号是
+#      miniupnpd-nftables（默认变体，OpenWrt 25.12 用 firewall4/nftables），
+#      必须显式选中；仅靠 luci-app-upnp 的 +miniupnpd 虚拟依赖不会进镜像。
 # DDNS：luci-app-ddns 自动拉起 ddns-scripts（含 services / resolveip / curl）。
 # WoL：两种后端都装，LuCI "Default WoL program" 下拉里 Etherwake 与
 #      Wakeonlan 都会出现，可按需切换；etherwake 额外支持接口/广播/密码。
+CONFIG_PACKAGE_miniupnpd-nftables=y
 CONFIG_PACKAGE_luci-app-upnp=y
 CONFIG_PACKAGE_luci-app-ddns=y
 CONFIG_PACKAGE_luci-app-wol=y
