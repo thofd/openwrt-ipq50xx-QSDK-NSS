@@ -2,9 +2,11 @@ OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬
 
 ## 本版内容
 
-- **EasyTier 2.7.0**：`easytier-core` 守护进程 + `luci-app-easytier` 配置界面，入口在 LuCI 的 **VPN → EasyTier**
+- **EasyTier 2.7.0 精简版（easytier-mini）**：核心换成官方 `easytier-mini` 精简二进制（约 4.5 MB，原完整版解包后约 18 MB），闪存和常驻内存都明显下降；`luci-app-easytier` 配置界面照常保留，入口在 LuCI 的 **VPN → EasyTier**
+  - `/usr/bin/easytier-core` 是一个兼容层：把 LuCI 传来的参数自动翻译成 mini 接受的 TOML 配置，用户原有的网络名/密钥/虚拟 IP/对端等设置照常生效，无需改配置
+  - `easytier-cli` 保留，所以「连接信息」状态页（节点/对端/路由）照常可查
+  - **注意 mini 是官方 POC**：只保留核心组网能力（TCP/UDP 隧道、TUN、DHCP、STUN、UDP 打洞、AES-GCM）。完整版特有的功能（KCP/QUIC/WG、端口转发、出口节点、mapped listener、protobuf 反射等）在 mini 下会被忽略并在日志里说明；同一台机器只能跑一个 mini 实例（管理端口固定 15888）
 - **不含 `easytier-web`**：Web 控制台是另一份独立二进制（十几 MB），本固件不带
-- `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
 - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
 - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
 - **内置 OpenAppFilter 验证版**（`luci-app-oaf` + `appfilter` + `kmod-oaf`）：从源码编译、**默认开启**，入口在 **服务 → OAF行为管理**。这版专门用来实测一件事——OAF 的 DPI 到底能不能拦住被 NSS 加速的流量（详见下方"验证版说明"）
@@ -90,6 +92,12 @@ grep -E 'ipv4_(rx|tx)_(pkts|bytes).*special' /sys/kernel/debug/qca-nss-drv/stats
 - **网络 → 防火墙 → 通用设置**：新增 **「允许外网通过 IPv6 访问路由器」** 开关。开启时写入一条名为 `Allow-WAN-IPv6-Router` 的防火墙规则（源 `wan`、`family ipv6`、动作 `ACCEPT`，目的为路由器本身），关闭时删除该规则；默认关闭。规则在 **网络 → 防火墙 → 流量规则** 里也能看到并单独管理
 - **网络 → 无线 → 编辑 radio1（5G）→ 常规设置**：新增 **「自动选信道时避开 DFS」** 勾选项（`acs_exclude_dfs`，默认勾选）。勾选后 5G 信道选「自动」时 ACS 只在非 DFS 信道（36–48 / 149–161）里选，不会落到 52–64、100–144 的 DFS 段（DFS 上 mac80211 拒绝扫描，只剩本机）
 - **勾选项真实生效**：LuCI 里把该开关设成 `rmempty = false`，保存时无论勾选与否都会把 `1`/`0` 明确写进 UCI（之前勾选状态下保存会把该项从 UCI 里删掉，导致生成的 hostapd 配置退回 `acs_exclude_dfs=0`）；取消勾选即写 `0`，ACS 恢复可选 DFS，完全尊重你的选择。另把 `wifi-scripts` 设备 schema 里 `acs_exclude_dfs` 的默认值改成 `true` 仅作兜底（UCI 没这个项时等同于默认勾选），不覆盖显式的 `0`。
+
+## 本版新增：UPnP / DDNS / Wake-on-LAN
+
+- **服务 → UPnP**：内置 `luci-app-upnp` + `miniupnpd`，可让内网设备自动请求端口映射。默认关闭，按需在页面里开启；**注意 UPnP 会放宽入站、有安全取舍，不需要就保持关闭**
+- **服务 → 动态 DNS**：内置 `luci-app-ddns` + `ddns-scripts`，支持常见 DDNS 服务商，把动态公网 IP 绑定到域名。默认无配置，需自己添加账户与域名
+- **服务 → Wake on LAN**：内置 `luci-app-wol`，并且**两种唤醒后端都装了**——页面里的「Default WoL program」下拉可切换 **Etherwake** 与 **Wakeonlan**。Etherwake 额外支持指定网卡/广播/密码，Wakeonlan 更轻量但不支持这些选项；按目标设备情况选一个即可
 
 ## 下载哪个
 

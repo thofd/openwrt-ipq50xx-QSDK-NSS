@@ -10,17 +10,18 @@ fix/
 ├── check-memory.sh              守住概览页内存卡片的交换区：按「已用」画（预演 002 补丁）
 ├── check-webui.sh               守住两处 LuCI 界面改动：uHTTPd 端口 + 防火墙 IPv6 外网开关（预演补丁）
 ├── config.sh                    往 .config 追加选项 + defconfig + 核对
-├── easytier.sh                  拉 EasyTier、验版本、取 UPX、打补丁
+├── easytier.sh                  拉 EasyTier、验版本（完整版 cli + mini core）、放 wrapper、打补丁
 ├── release-notes.sh             用 release-notes.md 渲染发布说明
 ├── release-notes.md             发布说明正文（@OPENWRT_REF@ / @SHA256SUMS@ / @BUILD_INFO@ 三个占位符）
 ├── config/
-│   ├── main.extra               → 追加到 .config（squashfs 256K、ccache）
+│   ├── main.extra               → 追加到 .config（squashfs 256K、ccache、UPnP/DDNS/WoL）
 │   ├── main.expect              这些行必须出现在 .config 里
 │   ├── easytier.extra           → 追加到 .config（kmod-tun、easytier、LuCI、无 web 控制台）
 │   └── easytier.expect
 └── patches/
     └── easytier/
-        ├── 0001-makefile-unpack.patch   Makefile：wget 加重试、装完 `upx -d`
+        ├── 0001-makefile-mini.patch     Makefile：完整版取 cli、mini 取 core、装 wrapper，免 UPX
+        ├── easytier-mini-wrapper.sh     core 兼容层：把 LuCI 的 flag 翻译成 mini 的 TOML
         ├── 0002-config-defaults.patch   默认配置：mtu 1400 / 多线程 / smoltcp=0
         ├── 0003-init-timing.patch       启动脚本：NSS 等待、幂等接口、ifup 而不是整份 reload
         └── expect.txt                   打完必须能在文件里找到这些文字
@@ -33,7 +34,8 @@ fix/
 
 | 补丁 | 改了什么 | 为什么 |
 |---|---|---|
-| 0001 | `make` 装完把 `easytier-core` 解包 | UPX 打包态启动瞬间把 18.8 MB 解压进不可回收的匿名内存；解包只多 1.69 MB 闪存，换回的是可回收的页缓存。打包和解包的 UPX 必须认识同一格式，所以 `easytier.sh` 把 UPX 钉在 4.2.4 并校验 sha256 |
+| 0001 | core 换成 `easytier-mini`，cli 仍取完整版 | mini 是官方精简版（约 4.5 MB，原解包后 18 MB），闪存与常驻内存都降；完整版 zip 只用来取 `easytier-cli` 保住状态页；mini 未加 UPX 壳，故不再需要 UPX 解包 |
+| 0001 + wrapper | `/usr/bin/easytier-core` 是 sh 兼容层 | mini 只接受 `-c`/`--config-server`，而 LuCI init 默认传 60+ 个 flag。wrapper 把核心 flag 翻译成等价 TOML（网络名/密钥/IP/DHCP/peer/proxy/listener 等）再 exec mini，config 模式与 -h/-V 直接透传；mini 不支持的高级 flag 跳过并记日志 |
 | 0001 | wget 加 `--tries=3 --timeout=120` | 二进制是从 GitHub Releases 拉的，偶发 5xx 会让整次构建白跑 |
 | 0002 | `mtu=1400`、`multi_thread=1`、`multi_thread_count=2` | `mtu` 空值时用的是 core 内置的 1380（每个隧道字节多 7% 包数、易撞 PMTU 黑洞）；2.7.0 上游默认开多线程，但这份脚本空值时会显式传 `--multi-thread false`，等于 2 核跑单核 |
 | 0003 | 等 `/etc/nss-boot-pending` 消失再动网络 | `nss-offload` 与本脚本同为 `START=99`，原来 5 秒后就重载 network/firewall，正好打断它 25 秒的自检；一旦被判成 LAN 不通就写 `/etc/nss-disabled`，此后整机走 CPU，WiFi 吞吐腰斩 |

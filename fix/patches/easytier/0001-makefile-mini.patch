@@ -1,0 +1,53 @@
+easytier: use compact easytier-mini core, keep full CLI
+
+Swap the 5 MB easytier-core for the POC easytier-mini binary (~4.5 MB raw,
+no UPX shell) to cut image size and runtime RAM. The LuCI app drives the core
+through CLI flags mini does not accept, so a POSIX sh wrapper is installed as
+/usr/bin/easytier-core: it translates flags to an equivalent TOML and execs
+/usr/bin/easytier-mini -c <toml>. Config-file mode and -h/-V pass through.
+easytier-cli stays (status page queries mini read-only RPC on :15888).
+--- a/package/luci-app-easytier/easytier/Makefile
++++ b/package/luci-app-easytier/easytier/Makefile
+@@ -4,6 +4,9 @@
+ PKG_NAME:=easytier
+ PKG_VERSION:=$(or $(EASYTIER_VERSION),2.7.0)
+ 
++# compact core from easytier-mini repo, same version
++MINI_VERSION:=$(PKG_VERSION)
++
+ ifeq ($(ARCH),mipsel)
+ 	APP_ARCH:=mipsel
+ endif
+@@ -63,10 +66,17 @@
+ 
+ define Build/Prepare
+ 	mkdir -p $(PKG_BUILD_DIR)
+-	if [ ! -f $(PKG_BUILD_DIR)/easytier-core ]; then \
+-		wget https://github.com/EasyTier/EasyTier/releases/download/v$(PKG_VERSION)/$(PKG_NAME)-linux-$(APP_ARCH)-v$(PKG_VERSION).zip -O $(PKG_BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION).zip; \
+-		unzip -o -j $(PKG_BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION).zip -d $(PKG_BUILD_DIR); \
+-		rm -f $(PKG_BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION).zip; \
++	# full archive: only easytier-cli is needed (status page)
++	if [ ! -f $(PKG_BUILD_DIR)/easytier-cli ]; then \
++		wget --tries=3 --timeout=120 https://github.com/EasyTier/EasyTier/releases/download/v$(PKG_VERSION)/easytier-linux-$(APP_ARCH)-v$(PKG_VERSION).zip -O $(PKG_BUILD_DIR)/full-$(PKG_VERSION).zip; \
++		unzip -o -j $(PKG_BUILD_DIR)/full-$(PKG_VERSION).zip '*/easytier-cli' -d $(PKG_BUILD_DIR); \
++		rm -f $(PKG_BUILD_DIR)/full-$(PKG_VERSION).zip; \
++	fi
++	# compact core from easytier-mini repo (single binary, no UPX shell)
++	if [ ! -f $(PKG_BUILD_DIR)/easytier-mini ]; then \
++		wget --tries=3 --timeout=120 https://github.com/EasyTier/easytier-mini/releases/download/v$(MINI_VERSION)/easytier-mini-linux-$(APP_ARCH)-v$(MINI_VERSION).zip -O $(PKG_BUILD_DIR)/mini-$(MINI_VERSION).zip; \
++		unzip -o -j $(PKG_BUILD_DIR)/mini-$(MINI_VERSION).zip easytier-mini -d $(PKG_BUILD_DIR); \
++		rm -f $(PKG_BUILD_DIR)/mini-$(MINI_VERSION).zip; \
+ 	fi
+ endef
+ 
+@@ -75,8 +85,8 @@
+ 
+ define Package/$(PKG_NAME)/install
+ 	$(INSTALL_DIR) $(1)/usr/bin
+-	$(CP) $(PKG_BUILD_DIR)/easytier-core $(1)/usr/bin/
+-	chmod 0755 $(1)/usr/bin/easytier-core
++	$(INSTALL_BIN) $(PKG_BUILD_DIR)/easytier-mini $(1)/usr/bin/easytier-mini
++	$(INSTALL_BIN) ./files/easytier-core.wrapper $(1)/usr/bin/easytier-core
+ 	$(CP) $(PKG_BUILD_DIR)/easytier-cli $(1)/usr/bin/
+ 	chmod 0755 $(1)/usr/bin/easytier-cli
+ ifdef CONFIG_EASYTIER_INCLUDE_WEBCONSOLE

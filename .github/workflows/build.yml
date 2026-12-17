@@ -152,7 +152,7 @@ jobs:
           EASYTIER_REPO: https://github.com/EasyTier/luci-app-easytier.git
         run: |
           set -euo pipefail
-          # 拉包、验版本与资产、取 UPX、打 fix/patches/easytier/*.patch —— 细节都在 fix/ 里。
+          # 拉包、验版本（完整版 cli + mini core）、放 core 兼容层、打 fix/patches/easytier/*.patch —— 细节都在 fix/ 里。
           bash "$GITHUB_WORKSPACE/pzl8-nss/fix/easytier.sh" "$GITHUB_WORKSPACE/openwrt"
 
           # 选中 kmod-tun / easytier / LuCI 界面，显式关掉 web 控制台，再核对一遍。
@@ -327,6 +327,7 @@ jobs:
             echo "fullcone_commit=${FULLCONE_COMMIT:-none}"
             echo "easytier_commit=${EASYTIER_COMMIT:-none}"
             echo "easytier_version=${EASYTIER_VER:-none}"
+            echo "easytier_core=${EASYTIER_CORE:-full}"
             echo "tag=build-${DATE:-unknown}"
             echo "date=$(date -u '+%Y-%m-%d %H:%M UTC')"
           } | tee "$GITHUB_WORKSPACE/build-info.txt"
@@ -376,21 +377,54 @@ jobs:
                 || echo "  gone     ${p}"
           done
 
+          # mini 方案：easytier-core 是 flag→TOML 的 sh wrapper（小脚本），
+          # easytier-mini 是精简 core（约 4.5MB），easytier-cli 来自完整版。
           core=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-core' 2>/dev/null | head -1)
           if [ -n "$core" ]; then
             sz=$(stat -c %s "$core")
-            echo "staged easytier-core: ${sz} bytes"
-            [ "$sz" -gt 15000000 ] ||
-                { echo "::error::easytier-core is ${sz} bytes - still UPX-packed"; exit 1; }
+            echo "staged easytier-core (wrapper): ${sz} bytes"
+            grep -q 'easytier-mini' "$core" ||
+                { echo "::error::easytier-core wrapper does not point to easytier-mini"; exit 1; }
           else
-            echo "easytier-core not found under build_dir - pack state unverified"
+            echo "::error::easytier-core wrapper not found under build_dir"; exit 1
+          fi
+          mini=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-mini' 2>/dev/null | head -1)
+          if [ -n "$mini" ]; then
+            sz=$(stat -c %s "$mini")
+            echo "staged easytier-mini: ${sz} bytes"
+            # 精简 core 远小于完整版解包后的 18MB；大于 15MB 说明拿错了完整版
+            [ "$sz" -lt 12000000 ] ||
+                { echo "::error::easytier-mini is ${sz} bytes - looks like the full core"; exit 1; }
+          else
+            echo "::error::easytier-mini not found under build_dir"; exit 1
+          fi
+          if ! find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-cli' 2>/dev/null | grep -q .; then
+            echo "::error::easytier-cli missing (status page needs it)"; exit 1
           fi
 
           if find "$GITHUB_WORKSPACE/openwrt/build_dir" -path '*root-*/usr/bin/easytier-web*' 2>/dev/null | grep -q .; then
             echo "::error::easytier-web is in the image - it must not be"
             exit 1
           fi
-          echo "easytier: core + cli in, web console out"
+          echo "easytier: mini core + wrapper + full cli in, web console out"
+
+          # UPnP / DDNS / Wake-on-LAN 产物断言
+          net_missing=""
+          for p in luci-app-upnp miniupnpd luci-app-ddns ddns-scripts luci-app-wol etherwake wakeonlan; do
+            if grep -q "^${p} - " "$FIRMWARE"/*.manifest; then
+              echo "  NET PRESENT  ${p}"
+            else
+              echo "::error::网络工具包未进产物: ${p}"; net_missing="$net_missing $p"
+            fi
+          done
+          [ -z "$net_missing" ] || { echo "::error::网络工具产物缺失:${net_missing}"; exit 1; }
+          # WoL 两种后端的可执行文件都要真正在镜像里
+          bd="$GITHUB_WORKSPACE/openwrt/build_dir"
+          for b in etherwake wakeonlan; do
+            find "$bd" -path "*root-*/usr/bin/$b" 2>/dev/null | grep -q . ||
+                { echo "::error::$b 二进制未进镜像"; exit 1; }
+          done
+          echo "net tools: UPnP + DDNS + WoL(etherwake & wakeonlan) all in image"
 
           # OAF 验证版产物断言：配置对了不等于打进镜像了，这里核对最终产物。
           # manifest 里包名格式是 "pkg - version"，内核包名是 kmod-oaf。
