@@ -2,11 +2,9 @@ OpenWrt `@OPENWRT_REF@` · H3C Magic RC3000 v1（丝印 HW-B）· 高通 NSS 硬
 
 ## 本版内容
 
-- **EasyTier 2.7.0 精简版（easytier-mini）**：核心换成官方 `easytier-mini` 精简二进制（约 4.5 MB，原完整版解包后约 18 MB），闪存和常驻内存都明显下降；`luci-app-easytier` 配置界面照常保留，入口在 LuCI 的 **VPN → EasyTier**
-  - `/usr/bin/easytier-core` 是一个兼容层：把 LuCI 传来的参数自动翻译成 mini 接受的 TOML 配置，用户原有的网络名/密钥/虚拟 IP/对端等设置照常生效，无需改配置
-  - `easytier-cli` 保留，所以「连接信息」状态页（节点/对端/路由）照常可查
-  - **注意 mini 是官方 POC**：只保留核心组网能力（TCP/UDP 隧道、TUN、DHCP、STUN、UDP 打洞、AES-GCM）。完整版特有的功能（KCP/QUIC/WG、端口转发、出口节点、mapped listener、protobuf 反射等）在 mini 下会被忽略并在日志里说明；同一台机器只能跑一个 mini 实例（管理端口固定 15888）
+- **EasyTier 2.7.0**：`easytier-core` 守护进程 + `luci-app-easytier` 配置界面，入口在 LuCI 的 **VPN → EasyTier**
 - **不含 `easytier-web`**：Web 控制台是另一份独立二进制（十几 MB），本固件不带
+- `easytier-core` 已解除 UPX 打包：启动时不再把约 19 MB 解压进不可回收的匿名内存，改为按需从 squashfs 缺页，常驻内存降到几 MB
 - 高通 NSS 硬件加速（ECM / Wi-Fi offload / SQM）、Argon 主题、SONiC Fullcone NAT（默认关闭）
 - **无线不再预置 mesh 接口**：原来的无线配置带一个禁用的 802.11s vif（`mesh_id 'pzl8-mesh'`），它在 LuCI 的「无线」页里照样占一行，射频起来时还会去尝试分配 mesh vdev、失败就重试。现在只有 2.4G / 5G 两个 AP；需要 mesh 时按 `etc/config/wireless` 里的注释显式建，并把信道钉死
 - **内置 OpenAppFilter 验证版**（`luci-app-oaf` + `appfilter` + `kmod-oaf`）：从源码编译、**默认开启**，入口在 **服务 → OAF行为管理**。这版专门用来实测一件事——OAF 的 DPI 到底能不能拦住被 NSS 加速的流量（详见下方"验证版说明"）
