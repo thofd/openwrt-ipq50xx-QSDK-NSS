@@ -89,7 +89,7 @@ grep -E 'ipv4_(rx|tx)_(pkts|bytes).*special' /sys/kernel/debug/qca-nss-drv/stats
 - **系统 → 管理权 → HTTP(S) Access**：除原有的「Redirect to HTTPS」外，现在有 **HTTP 端口** 与 **HTTPS 端口** 两个输入框。值取自 `uhttpd` 配置的 `listen_http` / `listen_https`（如 `0.0.0.0:80`、`[::]:80`），保存时**保留地址只换端口**，IPv4 与 IPv6 两条监听一起改；列表为空时按 `0.0.0.0:端口` + `[::]:端口` 生成
 - **网络 → 防火墙 → 通用设置**：新增 **「允许外网通过 IPv6 访问路由器」** 开关。开启时写入一条名为 `Allow-WAN-IPv6-Router` 的防火墙规则（源 `wan`、`family ipv6`、动作 `ACCEPT`，目的为路由器本身），关闭时删除该规则；默认关闭。规则在 **网络 → 防火墙 → 流量规则** 里也能看到并单独管理
 - **网络 → 无线 → 编辑 radio1（5G）→ 常规设置**：新增 **「自动选信道时避开 DFS」** 勾选项（`acs_exclude_dfs`，默认勾选）。勾选后 5G 信道选「自动」时 ACS 只在非 DFS 信道（36–48 / 149–161）里选，不会落到 52–64、100–144 的 DFS 段（DFS 上 mac80211 拒绝扫描，只剩本机）
-- **运行时兜底**：`wifi-scripts` 设备 schema 里 `acs_exclude_dfs` 的默认值也改成 `true`，所以即使 UCI 配置里没有这个选项（旧配置保留、备份恢复等），生成的 hostapd 配置仍是 `acs_exclude_dfs=1`，ACS 不会选到 DFS；手动取消勾选写入 `0` 时仍然生效。
+- **勾选项真实生效**：LuCI 里把该开关设成 `rmempty = false`，保存时无论勾选与否都会把 `1`/`0` 明确写进 UCI（之前勾选状态下保存会把该项从 UCI 里删掉，导致生成的 hostapd 配置退回 `acs_exclude_dfs=0`）；取消勾选即写 `0`，ACS 恢复可选 DFS，完全尊重你的选择。另把 `wifi-scripts` 设备 schema 里 `acs_exclude_dfs` 的默认值改成 `true` 仅作兜底（UCI 没这个项时等同于默认勾选），不覆盖显式的 `0`。
 
 ## 下载哪个
 
